@@ -1,12 +1,12 @@
 import type { ClientPricingConfig, OrderGrade, PlatformChoice, QureoSectionChoice } from './rules';
-import type { AcademicGrade, Chapter, SectionType } from '../types';
+import type { AcademicGrade, BookItem, Chapter, NewsColor, NewsItemRecord, NewsSize, SectionType } from '../types';
 import type { AdUnitConfig } from './adSystem';
 import { getFirebaseIdToken, getFirebaseIdTokenIfReady } from './cloudStore';
 import { classifyApiError, type ApiErrorKind } from './errorClassifier';
 
 export type { AdUnitConfig };
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 12000;
 
 const VISITOR_TOKEN_STORAGE_KEY = 'crovo_visitor_token';
 const OFFLINE_QUEUE_STORAGE_KEY = 'crovo_offline_queue';
@@ -20,6 +20,7 @@ export interface AuthUser {
   email: string;
   grade: 'bac1' | 'bac2';
   role: 'user' | 'admin';
+  isOwnerAdmin?: boolean;
   status: 'active' | 'suspended';
   suspendReason?: string | null;
 }
@@ -60,6 +61,7 @@ export interface LibraryAdDraftConfig {
 export interface PublicConfig extends ClientPricingConfig {
   ordersEnabled: boolean;
   pollClosed: boolean;
+  competitionMode?: boolean;
   offerActive: boolean;
   serverTime: string;
   libraryAd: {
@@ -89,6 +91,12 @@ export interface PublicConfig extends ClientPricingConfig {
   notificationsEnabled: boolean;
   notificationsIntervalDays: number;
   adminWhatsappDisplay: string;
+  paymentWalletNumber?: string;
+  backupWhatsappNumber?: string;
+  backupWhatsappEnabled?: boolean;
+  telegramChannelUrl?: string;
+  telegramContactUrl?: string;
+  telegramGroupUrl?: string;
   toolVideos?: ToolVideoConfig[];
   toolServices?: ToolServiceConfig[];
   quotaDegraded?: boolean;
@@ -110,6 +118,13 @@ export interface CommentItem {
   isOwner: boolean;
   likesCount: number;
   hasLiked: boolean;
+  targetType?: 'general' | 'lesson';
+  targetGrade?: 'bac1' | 'bac2' | null;
+  targetSection?: 'js' | 'py' | 'fin' | null;
+  chapterNum?: number | null;
+  lessonOrder?: number | null;
+  lessonTitle?: string | null;
+  questionKey?: string | null;
   createdAt: string;
   updatedAt: string | null;
   source?: 'cloud' | 'api';
@@ -126,6 +141,8 @@ export interface PollState {
   pollId?: string;
   question?: string;
   closed: boolean;
+  upcoming?: boolean;
+  allowMessage?: boolean;
   startsAt?: string | null;
   endsAt?: string | null;
   requiresAuth?: boolean;
@@ -290,12 +307,22 @@ export interface AdminPollItem {
   slug: string;
   question: string;
   isOpen: boolean;
+  allowMessage?: boolean;
+  upcoming?: boolean;
   startsAt: string | null;
   endsAt: string | null;
   createdAt: string;
   updatedAt: string | null;
   totalVotes: number;
   options: Array<{ key: string; label: string; sortOrder: number; votes: number; percent: number }>;
+}
+
+export interface AdminPollVoteItem {
+  userId: string;
+  choice: string;
+  choiceLabel: string;
+  message: string | null;
+  createdAt: string;
 }
 
 export interface AdminAuditLogItem {
@@ -381,6 +408,7 @@ interface QueuedTelemetryEvent {
   url: string;
   body: string;
   queuedAt: number;
+  dedupeKey?: string;
 }
 
 function readOfflineQueue(): QueuedTelemetryEvent[] {
@@ -394,9 +422,16 @@ function readOfflineQueue(): QueuedTelemetryEvent[] {
   }
 }
 
-function enqueueOfflineEvent(url: string, body: string): void {
+function enqueueOfflineEvent(url: string, body: string, dedupeKey?: string): void {
   const queue = readOfflineQueue();
-  queue.push({ url, body, queuedAt: Date.now() });
+  const now = Date.now();
+  const alreadyQueued = queue.some((item) =>
+    dedupeKey
+      ? item.dedupeKey === dedupeKey && now - item.queuedAt < 30 * 60_000
+      : item.url === url && item.body === body && now - item.queuedAt < 5 * 60_000
+  );
+  if (alreadyQueued) return;
+  queue.push({ url, body, queuedAt: now, ...(dedupeKey ? { dedupeKey } : {}) });
   writeStorage(OFFLINE_QUEUE_STORAGE_KEY, JSON.stringify(queue.slice(-30)));
 }
 
@@ -457,12 +492,14 @@ export class ApiError extends Error {
   requiresAuth?: boolean;
   kind: ApiErrorKind;
   retryable: boolean;
+  readonly isCancelled: boolean;
   constructor(message: string, status: number, requiresAuth?: boolean, kind?: ApiErrorKind, retryable = false) {
     super(message);
     this.status = status;
     this.requiresAuth = requiresAuth;
     this.kind = kind || classifyApiError(status, message).kind;
     this.retryable = retryable;
+    this.isCancelled = status === 499;
   }
 }
 
@@ -484,6 +521,9 @@ function isPublicFastEndpoint(url: string): boolean {
   const path = url.split('?')[0];
   return (
     path === '/api/bootstrap' ||
+    path === '/api/news' ||
+    path === '/api/books' ||
+    path.startsWith('/api/books/') ||
     path === '/api/config' ||
     path === '/api/library' ||
     path === '/api/questions/stats' ||
@@ -494,7 +534,9 @@ function isPublicFastEndpoint(url: string): boolean {
     path === '/api/push/vapid-public-key' ||
     path === '/api/push/status' ||
     path === '/api/analytics/event' ||
-    path === '/api/push/log-error'
+    path === '/api/ads/track' ||
+    path === '/api/push/log-error' ||
+    path === '/api/tutor/chat'
   );
 }
 
@@ -519,7 +561,12 @@ async function apiFetch<T>(url: string, init?: RequestInit & { timeoutMs?: numbe
       ? null
       : isPublicFastEndpoint(url) && method === 'GET'
       ? await getFirebaseIdTokenIfReady()
-      : isPublicFastEndpoint(url) && (url.startsWith('/api/analytics/') || url.startsWith('/api/push/') || url === '/api/questions/copy')
+      : isPublicFastEndpoint(url) &&
+        (url.startsWith('/api/analytics/') ||
+          url === '/api/ads/track' ||
+          url.startsWith('/api/push/') ||
+          url === '/api/questions/copy' ||
+          url === '/api/tutor/chat')
       ? await getFirebaseIdTokenIfReady()
       : await getFirebaseIdToken();
 
@@ -527,8 +574,35 @@ async function apiFetch<T>(url: string, init?: RequestInit & { timeoutMs?: numbe
     if (idToken) extraHeaders['Authorization'] = `Bearer ${idToken}`;
 
     const timeoutMs = typeof init?.timeoutMs === 'number' ? init.timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
-    const timeoutCtrl = !init?.signal && typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = timeoutCtrl ? setTimeout(() => timeoutCtrl.abort(), timeoutMs) : null;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    let externalAborted = false;
+
+    const onExternalAbort = () => {
+      externalAborted = true;
+      if (controller && !controller.signal.aborted) {
+        controller.abort(init?.signal?.reason ?? 'user_cancelled');
+      }
+    };
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        externalAborted = true;
+        controller?.abort(init.signal.reason ?? 'user_cancelled');
+      } else {
+        init.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const timer =
+      controller && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            if (!controller.signal.aborted) {
+              controller.abort('request_timeout');
+            }
+          }, timeoutMs)
+        : null;
 
     let response: Response;
     try {
@@ -536,7 +610,7 @@ async function apiFetch<T>(url: string, init?: RequestInit & { timeoutMs?: numbe
       response = await fetch(url, {
         credentials: 'include',
         ...fetchInit,
-        signal: init?.signal || timeoutCtrl?.signal,
+        signal: controller?.signal ?? init?.signal,
         headers: {
           'Content-Type': 'application/json',
           ...extraHeaders,
@@ -544,18 +618,25 @@ async function apiFetch<T>(url: string, init?: RequestInit & { timeoutMs?: numbe
         },
       });
     } catch (err) {
-      if (timer) clearTimeout(timer);
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        if (init?.signal?.aborted) {
-          throw err;
-        }
+      if (externalAborted || (init?.signal?.aborted && !timedOut) || err === 'user_cancelled') {
+        throw new ApiError('تم إلغاء الطلب بناءً على طلبك.', 499, false, 'timeout_error', false);
+      }
+      if (
+        timedOut ||
+        err === 'request_timeout' ||
+        (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+      ) {
         const classified = classifyApiError(408, 'Request timed out');
         throw new ApiError(classified.userMessage, 408, false, 'timeout_error', true);
       }
       const classified = classifyApiError(0, err instanceof Error ? err.message : 'Network error');
       throw new ApiError(classified.userMessage, 0, false, classified.kind, classified.retryable);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (init?.signal) {
+        init.signal.removeEventListener('abort', onExternalAbort);
+      }
     }
-    if (timer) clearTimeout(timer);
 
     const returnedVisitorToken = response.headers.get('X-Crovo-Visitor-Token');
     if (returnedVisitorToken) {
@@ -572,12 +653,16 @@ async function apiFetch<T>(url: string, init?: RequestInit & { timeoutMs?: numbe
     if (!response.ok) {
       const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
       const rawErrMsg =
-        obj && typeof obj.error === 'string'
+        obj && typeof obj.reply === 'string'
+          ? obj.reply
+          : obj && typeof obj.error === 'string'
           ? obj.error
           : `حدث خطأ غير متوقع (${response.status}).`;
       const classified = classifyApiError(response.status, rawErrMsg);
       const userFriendly =
-        obj && typeof obj.error === 'string' && response.status < 500 && classified.kind !== 'quota_exceeded'
+        obj && typeof obj.reply === 'string'
+          ? obj.reply
+          : obj && typeof obj.error === 'string' && response.status < 500 && classified.kind !== 'quota_exceeded'
           ? obj.error
           : classified.userMessage;
       throw new ApiError(
@@ -638,35 +723,104 @@ export const api = {
 
   getConfig: () => apiFetch<PublicConfig>('/api/config'),
 
+  getNews: () =>
+    apiFetch<{ news: NewsItemRecord[]; serverTime: string; quotaDegraded?: boolean }>('/api/news'),
+
+  getBooks: () =>
+    apiFetch<{ books: BookItem[]; quotaDegraded?: boolean }>('/api/books'),
+
+  trackBookDownload: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/books/${encodeURIComponent(id)}/download`, {
+      method: 'POST',
+    }),
+
   getLibrary: (grade: AcademicGrade, section: SectionType, signal?: AbortSignal) =>
     apiFetch<{ grade: AcademicGrade; section: SectionType; chapters: Chapter[] }>(
       `/api/library?grade=${encodeURIComponent(grade)}&section=${encodeURIComponent(section)}`,
       signal ? { signal } : undefined
     ),
 
-  trackEvent: async (payload: {
-    eventType: 'page_view' | 'library_open' | 'level_view' | 'library_search' | 'tool_view';
-    sessionId?: string;
-    path?: string;
-    grade?: AcademicGrade;
-    section?: SectionType;
-    chapterNum?: number;
-    query?: string;
-    resultsCount?: number;
-  }) => {
-    const body = JSON.stringify(payload);
-    try {
-      return await apiFetch<{ ok: boolean }>('/api/analytics/event', {
-        method: 'POST',
-        body,
-      });
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
-        enqueueOfflineEvent('/api/analytics/event', body);
+  trackEvent: (() => {
+    const recentEvents = new Map<string, number>();
+    const ANALYTICS_DEDUPE_STORAGE_KEY = 'crovo_recent_events_v1';
+
+    const getWindowMs = (eventType: string): number => {
+      if (eventType === 'page_view' || eventType === 'library_open' || eventType === 'tool_view') {
+        return 30 * 60_000;
       }
-      return { ok: false };
-    }
-  },
+      if (eventType === 'level_view') return 5 * 60_000;
+      if (eventType === 'library_search') return 2 * 60_000;
+      return 60_000;
+    };
+
+    const wasRecentlyTracked = (dedupeKey: string, windowMs: number): boolean => {
+      const now = Date.now();
+      const memTs = recentEvents.get(dedupeKey);
+      if (memTs && now - memTs < windowMs) return true;
+      if (typeof window !== 'undefined') {
+        try {
+          const raw = window.sessionStorage.getItem(ANALYTICS_DEDUPE_STORAGE_KEY);
+          const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+          const storedTs = Number(parsed[dedupeKey] || 0);
+          if (storedTs && now - storedTs < windowMs) {
+            recentEvents.set(dedupeKey, storedTs);
+            return true;
+          }
+          parsed[dedupeKey] = now;
+          const entries = Object.entries(parsed).filter(([, ts]) => now - Number(ts) < 60 * 60_000).slice(-60);
+          window.sessionStorage.setItem(ANALYTICS_DEDUPE_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+        } catch {
+          // Ignore sessionStorage errors
+        }
+      }
+      recentEvents.set(dedupeKey, now);
+      if (recentEvents.size > 120) {
+        const oldest = recentEvents.keys().next().value;
+        if (oldest) recentEvents.delete(oldest);
+      }
+      return false;
+    };
+
+    return async (payload: {
+      eventType: 'page_view' | 'library_open' | 'level_view' | 'library_search' | 'tool_view';
+      sessionId?: string;
+      path?: string;
+      grade?: AcademicGrade;
+      section?: SectionType;
+      chapterNum?: number;
+      query?: string;
+      resultsCount?: number;
+    }) => {
+      const windowMs = getWindowMs(payload.eventType);
+      const bucket = Math.floor(Date.now() / windowMs);
+      const dedupeKey = [
+        payload.eventType,
+        payload.path || '',
+        payload.grade || '',
+        payload.section || '',
+        payload.chapterNum ?? '',
+        (payload.query || '').trim().toLowerCase().slice(0, 60),
+      ].join(':');
+
+      if (wasRecentlyTracked(dedupeKey, windowMs)) {
+        return { ok: true, deduplicated: true };
+      }
+
+      const eventId = `${dedupeKey}:${bucket}`;
+      const body = JSON.stringify({ ...payload, eventId });
+      try {
+        return await apiFetch<{ ok: boolean }>('/api/analytics/event', {
+          method: 'POST',
+          body,
+        });
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
+          enqueueOfflineEvent('/api/analytics/event', body, eventId);
+        }
+        return { ok: false };
+      }
+    };
+  })(),
 
   getQuestionStats: () => apiFetch<QuestionStatsResponse>('/api/questions/stats'),
 
@@ -749,6 +903,13 @@ export const api = {
     moderationPending?: boolean;
     orderCode?: string;
     source?: 'standard' | 'post_whatsapp';
+    targetType?: 'general' | 'lesson';
+    targetGrade?: 'bac1' | 'bac2';
+    targetSection?: 'js' | 'py' | 'fin';
+    chapterNum?: number;
+    lessonOrder?: number;
+    lessonTitle?: string;
+    questionKey?: string;
     avatarDataUrl?: string | null;
     attachmentDataUrl?: string | null;
     attachmentBeforeDataUrl?: string | null;
@@ -806,10 +967,14 @@ export const api = {
   getPoll: (pollId?: string) =>
     apiFetch<PollState>(pollId ? `/api/poll?pollId=${encodeURIComponent(pollId)}` : '/api/poll'),
 
-  votePoll: (choice: string, pollId?: string) =>
+  votePoll: (choice: string, pollId?: string, message?: string) =>
     apiFetch<PollState>('/api/poll/vote', {
       method: 'POST',
-      body: JSON.stringify({ choice, ...(pollId ? { pollId } : {}) }),
+      body: JSON.stringify({
+        choice,
+        ...(pollId ? { pollId } : {}),
+        ...(typeof message === 'string' && message.trim() ? { message: message.trim() } : {}),
+      }),
     }),
 
   createOrder: (payload: {
@@ -907,6 +1072,13 @@ export const api = {
         status: 'approved' | 'pending' | 'hidden' | 'flagged';
         orderCode?: string | null;
         source?: string;
+        targetType?: 'general' | 'lesson';
+        targetGrade?: 'bac1' | 'bac2' | null;
+        targetSection?: 'js' | 'py' | 'fin' | null;
+        chapterNum?: number | null;
+        lessonOrder?: number | null;
+        lessonTitle?: string | null;
+        questionKey?: string | null;
         likesCount?: number;
         reportsCount: number;
         reports: Array<{ reason: string; createdAt: string }>;
@@ -1179,13 +1351,120 @@ export const api = {
       body: JSON.stringify({ imageDataUrl }),
     }),
 
-  adminPolls: () => apiFetch<{ polls: AdminPollItem[] }>('/api/admin/polls'),
+  adminNews: () =>
+    apiFetch<{
+      news: NewsItemRecord[];
+      quotaDegraded?: boolean;
+      dbStatus?: DbStatusState;
+      dbError?: string | null;
+      staleSnapshot?: boolean;
+    }>('/api/admin/news'),
+
+  adminCreateNews: (payload: {
+    title: string;
+    content: string;
+    color: NewsColor;
+    size: NewsSize;
+    isUrgent: boolean;
+    displaySeconds: number;
+    startsAt?: string | null;
+    endsAt?: string | null;
+    isActive: boolean;
+  }) =>
+    apiFetch<{ ok: boolean; item: NewsItemRecord }>('/api/admin/news', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdateNews: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      content: string;
+      color: NewsColor;
+      size: NewsSize;
+      isUrgent: boolean;
+      displaySeconds: number;
+      startsAt: string | null;
+      endsAt: string | null;
+      isActive: boolean;
+    }>
+  ) =>
+    apiFetch<{ ok: boolean; item: NewsItemRecord }>(`/api/admin/news/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminDeleteNews: (id: string) =>
+    apiFetch<{ ok: boolean; id: string }>(`/api/admin/news/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminBooks: () =>
+    apiFetch<{
+      books: BookItem[];
+      quotaDegraded?: boolean;
+      dbStatus?: DbStatusState;
+      dbError?: string | null;
+      staleSnapshot?: boolean;
+    }>('/api/admin/books'),
+
+  adminCreateBook: (payload: {
+    title: string;
+    description: string;
+    grade: 'bac1' | 'bac2' | 'all';
+    subject: 'js' | 'py' | 'fin' | 'general';
+    category?: string;
+    coverUrl?: string;
+    pdfUrl: string;
+    fileSize?: string;
+    isPublished: boolean;
+    sortOrder?: number;
+  }) =>
+    apiFetch<{ ok: boolean; item: BookItem }>('/api/admin/books', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdateBook: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      description: string;
+      grade: 'bac1' | 'bac2' | 'all';
+      subject: 'js' | 'py' | 'fin' | 'general';
+      category: string;
+      coverUrl: string;
+      pdfUrl: string;
+      fileSize: string;
+      isPublished: boolean;
+      sortOrder: number;
+    }>
+  ) =>
+    apiFetch<{ ok: boolean; item: BookItem }>(`/api/admin/books/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminDeleteBook: (id: string) =>
+    apiFetch<{ ok: boolean; id: string }>(`/api/admin/books/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminPolls: () =>
+    apiFetch<{
+      polls: AdminPollItem[];
+      quotaDegraded?: boolean;
+      staleSnapshot?: boolean;
+      dbStatus?: DbStatusState;
+    }>('/api/admin/polls'),
 
   adminCreatePoll: (payload: {
     question: string;
     options: string[];
     startsAt?: string | null;
     endsAt?: string | null;
+    allowMessage?: boolean;
   }) =>
     apiFetch<{ ok: boolean; id: string }>('/api/admin/polls', {
       method: 'POST',
@@ -1197,6 +1476,7 @@ export const api = {
     payload: {
       question?: string;
       isOpen?: boolean;
+      allowMessage?: boolean;
       startsAt?: string | null;
       endsAt?: string | null;
       options?: Array<{ key: string; label: string }>;
@@ -1206,6 +1486,16 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  adminDeletePoll: (id: string) =>
+    apiFetch<{ ok: boolean; id: string }>(`/api/admin/polls/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  adminGetPollVotes: (id: string) =>
+    apiFetch<{ pollId: string; allowMessage: boolean; votes: AdminPollVoteItem[] }>(
+      `/api/admin/polls/${encodeURIComponent(id)}/votes`
+    ),
 
   adminExportPollJson: (id: string) =>
     apiFetch<Record<string, unknown>>(`/api/admin/polls/${encodeURIComponent(id)}/export`),
@@ -1346,8 +1636,41 @@ export const api = {
       body: JSON.stringify({ pollId }),
     }),
 
+  trackAdEvent: (adId: string, event: 'impression' | 'click') =>
+    apiFetch<{ ok: boolean; adId?: string; stats?: { impressions: number; clicks: number; updatedAt: string } }>(
+      '/api/ads/track',
+      {
+        method: 'POST',
+        body: JSON.stringify({ adId, event }),
+      }
+    ),
+
+  adminVerifySecret: (secretCode: string) =>
+    apiFetch<{ ok: boolean }>('/api/admin/verify-secret', {
+      method: 'POST',
+      body: JSON.stringify({ secretCode }),
+    }),
+
+  adminSwitchModeSilently: (secretCode: string, competitionMode?: boolean) =>
+    apiFetch<{
+      ok: boolean;
+      competitionMode: boolean;
+      savedToFirestore?: boolean;
+      config: PublicConfig;
+    }>('/api/admin/mode-switch', {
+      method: 'POST',
+      body: JSON.stringify(
+        typeof competitionMode === 'boolean' ? { secretCode, competitionMode } : { secretCode }
+      ),
+    }),
+
   adminUpdateSettings: (payload: Record<string, unknown> & { resetToRegularPrices?: boolean }) =>
-    apiFetch<{ ok: boolean; config: PublicConfig }>('/api/admin/settings', {
+    apiFetch<{
+      ok: boolean;
+      config: PublicConfig;
+      savedViaEmergencyFallback?: boolean;
+      dbStatus?: DbStatusState;
+    }>('/api/admin/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -1361,4 +1684,271 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  tutorChat: (
+    payload: {
+      message: string;
+      history?: Array<{ role: 'user' | 'model'; content: string }>;
+      context?: {
+        grade?: string;
+        subject?: string;
+        levelNumber?: number;
+        levelName?: string;
+        lessonTitle?: string;
+        questionText?: string;
+        correctAnswer?: string;
+        codeSnippet?: string;
+        explanation?: string;
+      };
+    },
+    options?: { signal?: AbortSignal }
+  ) =>
+    apiFetch<{ ok: boolean; reply: string; modelUsed?: string }>('/api/tutor/chat', {
+      method: 'POST',
+      timeoutMs: 35000,
+      signal: options?.signal,
+      body: JSON.stringify(payload),
+    }),
+
+  tutorChatStream: async (
+    payload: {
+      message: string;
+      history?: Array<{ role: 'user' | 'model'; content: string }>;
+      context?: {
+        grade?: string;
+        subject?: string;
+        levelNumber?: number;
+        levelName?: string;
+        lessonTitle?: string;
+        questionText?: string;
+        correctAnswer?: string;
+        codeSnippet?: string;
+        explanation?: string;
+      };
+    },
+    callbacks: {
+      onStart?: () => void;
+      onDelta: (chunkText: string, accumulatedText: string) => void;
+    },
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<{ ok: boolean; reply: string; modelUsed?: string }> => {
+    const extraHeaders: Record<string, string> = {};
+    const visitorToken = readStorage(VISITOR_TOKEN_STORAGE_KEY);
+    const idToken = await getFirebaseIdTokenIfReady();
+    if (visitorToken) extraHeaders['X-Crovo-Visitor'] = visitorToken;
+    if (idToken) extraHeaders['Authorization'] = `Bearer ${idToken}`;
+
+    const timeoutMs = typeof options?.timeoutMs === 'number' ? options.timeoutMs : 45000;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+    let externalAborted = false;
+
+    const onExternalAbort = () => {
+      externalAborted = true;
+      if (controller && !controller.signal.aborted) {
+        controller.abort(options?.signal?.reason ?? 'user_cancelled');
+      }
+    };
+
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        externalAborted = true;
+        controller?.abort(options.signal.reason ?? 'user_cancelled');
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const resetInactivityTimer = () => {
+      if (timer) clearTimeout(timer);
+      if (controller && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          if (!controller.signal.aborted) {
+            controller.abort('request_timeout');
+          }
+        }, timeoutMs);
+      }
+    };
+
+    resetInactivityTimer();
+
+    let response: Response;
+    try {
+      response = await fetch('/api/tutor/chat', {
+        method: 'POST',
+        credentials: 'include',
+        signal: controller?.signal ?? options?.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ ...payload, stream: true }),
+      });
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      if (options?.signal) options.signal.removeEventListener('abort', onExternalAbort);
+      if (externalAborted || (options?.signal?.aborted && !timedOut) || err === 'user_cancelled') {
+        throw new ApiError('تم إلغاء الطلب بناءً على طلبك.', 499, false, 'timeout_error', false);
+      }
+      if (
+        timedOut ||
+        err === 'request_timeout' ||
+        (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+      ) {
+        const classified = classifyApiError(408, 'Request timed out');
+        throw new ApiError(classified.userMessage, 408, false, 'timeout_error', true);
+      }
+      const classified = classifyApiError(0, err instanceof Error ? err.message : 'Network error');
+      throw new ApiError(classified.userMessage, 0, false, classified.kind, classified.retryable);
+    }
+
+    const returnedVisitorToken = response.headers.get('X-Crovo-Visitor-Token');
+    if (returnedVisitorToken) {
+      writeStorage(VISITOR_TOKEN_STORAGE_KEY, returnedVisitorToken);
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+      if (timer) clearTimeout(timer);
+      if (options?.signal) options.signal.removeEventListener('abort', onExternalAbort);
+
+      let data: unknown = null;
+      try {
+        data = await response.json();
+      } catch {
+        // Non-JSON response
+      }
+      const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+      if (response.ok && obj && typeof obj.reply === 'string') {
+        callbacks.onDelta(obj.reply, obj.reply);
+        return {
+          ok: true,
+          reply: obj.reply,
+          modelUsed: typeof obj.modelUsed === 'string' ? obj.modelUsed : undefined,
+        };
+      }
+      const rawErrMsg =
+        obj && typeof obj.reply === 'string'
+          ? obj.reply
+          : obj && typeof obj.error === 'string'
+          ? obj.error
+          : `حدث خطأ غير متوقع (${response.status}).`;
+      const classified = classifyApiError(response.status, rawErrMsg);
+      const userFriendly =
+        obj && typeof obj.reply === 'string'
+          ? obj.reply
+          : obj && typeof obj.error === 'string' && response.status < 500 && classified.kind !== 'quota_exceeded'
+          ? obj.error
+          : classified.userMessage;
+      throw new ApiError(
+        userFriendly,
+        response.status,
+        Boolean(obj?.requiresAuth),
+        classified.kind,
+        classified.retryable
+      );
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let accumulated = '';
+    let modelUsed: string | undefined;
+
+    const processEventBlock = (block: string) => {
+      const normalized = block.replace(/\r\n/g, '\n').trim();
+      if (!normalized) return;
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of normalized.split('\n')) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawData = dataLines.join('\n');
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(rawData) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (eventName === 'start') {
+        callbacks.onStart?.();
+        return;
+      }
+      if (eventName === 'delta') {
+        const text = typeof parsed.text === 'string' ? parsed.text : '';
+        if (text) {
+          accumulated += text;
+          callbacks.onDelta(text, accumulated);
+        }
+        return;
+      }
+      if (eventName === 'done') {
+        if (typeof parsed.modelUsed === 'string') {
+          modelUsed = parsed.modelUsed;
+        }
+        return;
+      }
+      if (eventName === 'error') {
+        const errStatus = typeof parsed.status === 'number' ? parsed.status : 503;
+        const msg =
+          (typeof parsed.reply === 'string' && parsed.reply) ||
+          (typeof parsed.error === 'string' && parsed.error) ||
+          'تعذر الحصول على رد من المدرس الذكي حالياً.';
+        const classified = classifyApiError(errStatus, msg);
+        throw new ApiError(msg, errStatus, false, classified.kind, classified.retryable);
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        resetInactivityTimer();
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+
+        let sepIndex = buffer.indexOf('\n\n');
+        while (sepIndex !== -1) {
+          const eventBlock = buffer.slice(0, sepIndex);
+          buffer = buffer.slice(sepIndex + 2);
+          processEventBlock(eventBlock);
+          sepIndex = buffer.indexOf('\n\n');
+        }
+      }
+      if (buffer.trim()) {
+        processEventBlock(buffer);
+      }
+      return { ok: true, reply: accumulated, modelUsed };
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (externalAborted || (options?.signal?.aborted && !timedOut) || err === 'user_cancelled') {
+        throw new ApiError('تم إلغاء الطلب بناءً على طلبك.', 499, false, 'timeout_error', false);
+      }
+      if (
+        timedOut ||
+        err === 'request_timeout' ||
+        (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError'))
+      ) {
+        const classified = classifyApiError(408, 'Request timed out');
+        throw new ApiError(classified.userMessage, 408, false, 'timeout_error', true);
+      }
+      const classified = classifyApiError(0, err instanceof Error ? err.message : 'Stream interrupted');
+      throw new ApiError(classified.userMessage, 0, false, classified.kind, classified.retryable);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+      reader.cancel().catch(() => {});
+    }
+  },
 };

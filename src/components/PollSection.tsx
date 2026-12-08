@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, CheckCircle2, Lock, LogIn, ShieldCheck } from 'lucide-react';
+import { BarChart3, CheckCircle2, Clock, Lock, LogIn, MessageSquare, ShieldCheck } from 'lucide-react';
 import { api, ApiError, AuthUser, PollState } from '../utils/api';
 import {
   getFirebaseUid,
@@ -8,6 +8,18 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { getCachedPoll, hasCompletedInitialBootstrap, setFastPoll, subscribeFastStore } from '../utils/fastStore';
 
+function formatPollTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      dateStyle: 'short',
+      timeStyle: 'short',
+    }).format(new Date(iso));
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
+
 export const PollSection: React.FC = () => {
   const { user, openAuthModal } = useAuth();
   const [poll, setPoll] = useState<PollState | null>(() => getCachedPoll());
@@ -15,6 +27,7 @@ export const PollSection: React.FC = () => {
   const [loading, setLoading] = useState(() => !getCachedPoll());
   const [submitting, setSubmitting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [voteMessage, setVoteMessage] = useState('');
   const lastFetchedAuthUidRef = useRef<string | null | undefined>(undefined);
 
   const loadPoll = useCallback(async () => {
@@ -87,26 +100,32 @@ export const PollSection: React.FC = () => {
 
   const submitVote = useCallback(
     async (choiceKey: string) => {
-      if (!activePoll || activePoll.closed || activePoll.userChoice || submitting) return;
+      if (!activePoll || activePoll.closed || activePoll.upcoming || activePoll.userChoice || submitting) return;
       setSubmitting(choiceKey);
       setError(null);
+      const trimmedMsg = activePoll.allowMessage ? voteMessage.trim().slice(0, 300) : '';
       try {
         try {
-          const updated = await api.votePoll(choiceKey, activePoll.pollId);
+          const updated = await api.votePoll(choiceKey, activePoll.pollId, trimmedMsg || undefined);
           setPoll(updated);
           setCloudPoll(updated);
           setFastPoll(updated);
+          setVoteMessage('');
         } catch (apiErr) {
-          if (apiErr instanceof ApiError && (apiErr.status === 401 || apiErr.status === 403 || apiErr.status === 409)) {
+          if (
+            apiErr instanceof ApiError &&
+            (apiErr.status === 400 || apiErr.status === 401 || apiErr.status === 403 || apiErr.status === 409)
+          ) {
             throw apiErr;
           }
           const fbUid = getFirebaseUid();
           if (!fbUid || !activePoll.pollId) throw apiErr;
-          const cloudRes = await votePollCloud(activePoll.pollId, fbUid, choiceKey);
+          const cloudRes = await votePollCloud(activePoll.pollId, fbUid, choiceKey, trimmedMsg || undefined);
           if (!cloudRes) throw apiErr;
           setPoll(cloudRes);
           setCloudPoll(cloudRes);
           setFastPoll(cloudRes);
+          setVoteMessage('');
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -124,22 +143,28 @@ export const PollSection: React.FC = () => {
         setSubmitting(null);
       }
     },
-    [activePoll, submitting, openAuthModal, loadPoll]
+    [activePoll, submitting, voteMessage, openAuthModal, loadPoll]
   );
 
   const handleOptionClick = (choiceKey: string) => {
-    if (!activePoll || activePoll.closed || activePoll.userChoice || submitting) return;
+    if (!activePoll || activePoll.closed || activePoll.upcoming || activePoll.userChoice || submitting) return;
     if (!user) {
+      const trimmedMsg = activePoll.allowMessage ? voteMessage.trim().slice(0, 300) : '';
       openAuthModal(
         'التصويت متاح لأصحاب الحسابات فقط لمنع تكرار الأصوات. سجل دخول أو أنشئ حسابًا في ثواني!',
         async () => {
           try {
             const latest = await api.getPoll();
             setPoll(latest);
-            if (!latest.closed && !latest.userChoice) {
-              const updated = await api.votePoll(choiceKey, latest.pollId);
+            if (!latest.closed && !latest.upcoming && !latest.userChoice) {
+              const updated = await api.votePoll(
+                choiceKey,
+                latest.pollId,
+                latest.allowMessage && trimmedMsg ? trimmedMsg : undefined
+              );
               setPoll(updated);
               setCloudPoll(updated);
+              setVoteMessage('');
             }
           } catch (err) {
             setError(err instanceof Error ? err.message : 'تعذر تسجيل صوتك.');
@@ -173,7 +198,11 @@ export const PollSection: React.FC = () => {
         ];
 
   const isClosed = Boolean(pollToRender?.closed);
+  const isUpcoming = Boolean(pollToRender?.upcoming);
   const alreadyVoted = Boolean(pollToRender?.userChoice);
+  const canAttachMessage = Boolean(pollToRender?.allowMessage && !isClosed && !isUpcoming && !alreadyVoted);
+  const formattedStart = formatPollTime(pollToRender?.startsAt);
+  const formattedEnd = formatPollTime(pollToRender?.endsAt);
 
   return (
     <section
@@ -199,11 +228,19 @@ export const PollSection: React.FC = () => {
                 className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold font-ios ${
                   isClosed
                     ? 'bg-rose-100/80 text-rose-700 border border-rose-200'
+                    : isUpcoming
+                    ? 'bg-amber-100/90 text-amber-800 border border-amber-200'
                     : 'bg-indigo-100/90 text-indigo-700 border border-indigo-200'
                 }`}
               >
-                {isClosed ? <Lock className="w-3 h-3" /> : <ShieldCheck className="w-3 h-3" />}
-                <span>{isClosed ? 'مغلق' : 'تصويت نشط'}</span>
+                {isClosed ? (
+                  <Lock className="w-3 h-3" />
+                ) : isUpcoming ? (
+                  <Clock className="w-3 h-3" />
+                ) : (
+                  <ShieldCheck className="w-3 h-3" />
+                )}
+                <span>{isClosed ? 'مغلق' : isUpcoming ? 'يبدأ قريباً' : 'تصويت نشط'}</span>
               </span>
             </div>
 
@@ -213,6 +250,12 @@ export const PollSection: React.FC = () => {
             <p className="text-xs text-slate-600 font-ios">
               صوت واحد فقط لكل حساب مسجّل — النتائج وعدد الأصوات تتحدث مباشرة بشفافية كاملة.
             </p>
+            {(formattedStart || formattedEnd) && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 font-ios pt-0.5">
+                {formattedStart && <span>يبدأ: {formattedStart}</span>}
+                {formattedEnd && <span>ينتهي: {formattedEnd}</span>}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
@@ -227,7 +270,7 @@ export const PollSection: React.FC = () => {
         </div>
 
         {/* Account Required Notice if Signed Out */}
-        {!user && !isClosed && (
+        {!user && !isClosed && !isUpcoming && (
           <div className="mb-4 p-3 rounded-2xl bg-gradient-to-l from-indigo-50/90 via-white/80 to-purple-50/90 border border-indigo-200/70 flex flex-wrap items-center justify-between gap-2 text-xs font-ios">
             <span className="font-bold text-slate-700">
               سجّل دخولك بحسابك أو أنشئ حساباً في ثوانٍ للتصويت (يُمنع التصويت المكرر).
@@ -268,12 +311,12 @@ export const PollSection: React.FC = () => {
                 const maxCount = Math.max(1, ...options.map((o) => o.count || 0));
                 return options.map((opt, idx) => {
                   const isSelected = pollToRender?.userChoice === opt.key;
-                  const isClickable = !isClosed && !alreadyVoted && !submitting;
+                  const isClickable = !isClosed && !isUpcoming && !alreadyVoted && !submitting;
                   const accentBar =
                     idx % 2 === 0
                       ? 'from-indigo-600 to-purple-600'
                       : 'from-sky-500 to-indigo-600';
-                  const ratio = opt.count > 0 ? Math.max(0.05, opt.count / maxCount) : 0.02;
+                  const ratio = opt.count > 0 ? Math.max(0.05, opt.count / maxCount) : 0;
 
                   return (
                     <button
@@ -330,6 +373,28 @@ export const PollSection: React.FC = () => {
                 });
               })()}
             </div>
+
+            {canAttachMessage && (
+              <div className="clay-inset p-3 sm:p-4 rounded-2xl space-y-2 border border-indigo-200/60">
+                <label
+                  htmlFor="poll-voter-message"
+                  className="flex items-center gap-1.5 text-xs font-bold text-slate-800 font-ios"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>رسالة أو ملاحظة مرفقة مع تصويتك (اختياري):</span>
+                </label>
+                <textarea
+                  id="poll-voter-message"
+                  data-testid="poll-message-input"
+                  rows={2}
+                  maxLength={300}
+                  value={voteMessage}
+                  onChange={(e) => setVoteMessage(e.target.value)}
+                  placeholder="اكتب رأيك أو سبب اختيارك قبل الضغط على أحد الخيارات بالأعلى..."
+                  className="w-full p-2.5 rounded-xl text-xs sm:text-sm font-ios clay-card border-none outline-none text-slate-900 resize-none"
+                />
+              </div>
+            )}
           </div>
         )}
 

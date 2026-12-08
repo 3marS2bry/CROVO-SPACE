@@ -1,6 +1,8 @@
 // Pure WebCrypto RFC 8291 (aes128gcm) + RFC 8292 (VAPID ES256) Web Push sender
 // Zero node:* or web-push npm dependencies so it runs natively on Cloudflare Pages Functions and Node.js 20+.
 
+import { getPublishedCurriculumStats } from '../../src/utils/curriculumStats.ts';
+
 export interface NotificationTemplate {
   id: string;
   category: 'offer' | 'service' | 'update';
@@ -9,19 +11,21 @@ export interface NotificationTemplate {
   url: string;
 }
 
+const curriculumStats = getPublishedCurriculumStats();
+
 export const NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
   {
     id: 'offer-50',
     category: 'offer',
-    title: 'عرض الـ50% من CROVO SPACE لسه شغال! ⚡',
-    body: 'حل منصة QUREO بالكامل للترمين بـ50 جنيه بدل 100 جنيه — وفر وقتك وذاكر براحتك.',
+    title: 'أسعار اشتراك CROVO SPACE الرسمية والميسّرة! ⚡',
+    body: 'حل ترم واحد بـ 49 ج، والمنصة بالكامل (ترمين) بـ 99 ج — وفر وقتك وذاكر براحتك.',
     url: '/?offer=1',
   },
   {
     id: 'service-bundle',
     category: 'service',
     title: 'باقة تانية بكالوريا: QUREO + ثقافة مالية 🎯',
-    body: 'ممكن تشترك في المنصتين مع بعض بـ100 جنيه بدل 200 جنيه بمحاكاة بشرية كاملة بدون أي كشف.',
+    body: 'اشترك في المنصتين مع بعض بـ 199 جنيه بمحاكاة بشرية كاملة وتأمين متكامل.',
     url: '/',
   },
   {
@@ -34,7 +38,7 @@ export const NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
   {
     id: 'offer-time-saver',
     category: 'offer',
-    title: 'وفر وقتك في حل 600+ سؤال بدل السهر! ⏱️',
+    title: `وفر وقتك في حل ${curriculumStats.questionsLabel} بدل السهر! ⏱️`,
     body: 'أداة CROVO مصممة لتنفيذ الحلول بهدوء وبأسلوب طبيعي يختصر عليك ساعات من المجهود.',
     url: '/',
   },
@@ -49,13 +53,13 @@ export const NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     id: 'update-help-center',
     category: 'update',
     title: 'مكتبة الحلول المجانية جاهزة ومحدثة بالكامل ✅',
-    body: 'جميع مستويات أولى بكالوريا (42 مستوى) وتانية بكالوريا (54 جافا + 25 بايثون + 8 مالية) متاحة للنسخ.',
+    body: `جميع مستويات أولى بكالوريا (${curriculumStats.bac1JavaChapters || 42} مستوى) وتانية بكالوريا (${curriculumStats.bac2JavaChapters || 54} جافا + ${curriculumStats.bac2PythonChapters || 25} بايثون + ${curriculumStats.bac2FinancialChapters || 8} مالية) متاحة للنسخ.`,
     url: '/#solutions-library',
   },
   {
     id: 'offer-poll',
     category: 'offer',
-    title: 'شاركنا رأيك: تحب نمد عرض الـ50%؟ 🗳️',
+    title: 'شاركنا رأيك في تطويرات منصة CROVO SPACE 🗳️',
     body: 'صوّت في الاستفتاء المباشر على الموقع وتابع نتائج التصويت مع باقي الطلاب.',
     url: '/#poll-section',
   },

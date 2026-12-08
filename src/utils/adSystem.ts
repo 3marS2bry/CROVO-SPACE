@@ -1,4 +1,5 @@
 import type React from 'react';
+import { getPublishedCurriculumStats } from './curriculumStats';
 
 export type AdType =
   | 'announcement_bar'
@@ -25,11 +26,11 @@ export type AdPlacement =
   | 'overlay_timed'
   | 'overlay_interstitial';
 
-export type AdStatus = 'active' | 'paused' | 'draft' | 'scheduled' | 'archived';
+export type AdStatus = 'active' | 'paused' | 'draft' | 'scheduled' | 'expired' | 'archived';
 
 export type AdDeviceTarget = 'both' | 'mobile' | 'desktop';
 export type AdFrequencyMode = 'always' | 'once' | 'recurring';
-export type AdPageTarget = 'all' | 'library' | 'toolDetails' | 'reviews';
+export type AdPageTarget = 'all' | 'library' | 'toolDetails' | 'reviews' | 'books';
 
 export type AdIconName =
   | 'sparkles'
@@ -167,6 +168,20 @@ export interface AdBehaviorConfig {
   deviceTarget: AdDeviceTarget;
 }
 
+export interface AdSponsorMeta {
+  advertiserName: string;
+  businessName: string;
+  priceAmount?: number;
+  currency: string;
+  dealNotes: string;
+}
+
+export interface AdStatsMeta {
+  impressions: number;
+  clicks: number;
+  updatedAt?: string;
+}
+
 export interface AdDraftSnapshot {
   name: string;
   type: AdType;
@@ -175,6 +190,7 @@ export interface AdDraftSnapshot {
   design: AdDesignConfig;
   motion: AdMotionConfig;
   behavior: AdBehaviorConfig;
+  sponsor?: AdSponsorMeta;
   updatedAt: string;
 }
 
@@ -190,6 +206,8 @@ export interface AdUnitConfig {
   design: AdDesignConfig;
   motion: AdMotionConfig;
   behavior: AdBehaviorConfig;
+  sponsor?: AdSponsorMeta;
+  stats?: AdStatsMeta;
   draft?: AdDraftSnapshot | null;
   createdAt: string;
   updatedAt: string;
@@ -630,6 +648,7 @@ const VALID_STATUSES: Set<AdStatus> = new Set([
   'paused',
   'draft',
   'scheduled',
+  'expired',
   'archived',
 ]);
 
@@ -784,7 +803,7 @@ export function sanitizeAdBehavior(raw: unknown, base?: AdBehaviorConfig): AdBeh
   const b = base || buildDefaultBehavior();
   if (!raw || typeof raw !== 'object') return { ...b };
   const bv = raw as Partial<AdBehaviorConfig>;
-  const validPages: Set<AdPageTarget> = new Set(['all', 'library', 'toolDetails', 'reviews']);
+  const validPages: Set<AdPageTarget> = new Set(['all', 'library', 'toolDetails', 'reviews', 'books']);
   const pages = Array.isArray(bv.pages)
     ? bv.pages.filter((p): p is AdPageTarget => validPages.has(p as AdPageTarget))
     : b.pages;
@@ -808,6 +827,56 @@ export function sanitizeAdBehavior(raw: unknown, base?: AdBehaviorConfig): AdBeh
   };
 }
 
+export function sanitizeAdSponsor(raw: unknown, base?: AdSponsorMeta): AdSponsorMeta | undefined {
+  if (!raw && !base) return undefined;
+  const s = raw && typeof raw === 'object' ? (raw as Partial<AdSponsorMeta>) : {};
+  const advertiserName =
+    typeof s.advertiserName === 'string'
+      ? s.advertiserName.trim().slice(0, 120)
+      : base?.advertiserName || '';
+  const businessName =
+    typeof s.businessName === 'string'
+      ? s.businessName.trim().slice(0, 140)
+      : base?.businessName || '';
+  const dealNotes =
+    typeof s.dealNotes === 'string' ? s.dealNotes.trim().slice(0, 400) : base?.dealNotes || '';
+  const currency =
+    typeof s.currency === 'string' && s.currency.trim()
+      ? s.currency.trim().slice(0, 12)
+      : base?.currency || 'EGP';
+  const rawPrice =
+    typeof s.priceAmount === 'number'
+      ? s.priceAmount
+      : s.priceAmount !== undefined
+        ? Number(s.priceAmount)
+        : base?.priceAmount ?? 0;
+  const priceAmount = Number.isFinite(rawPrice) ? Math.max(0, Math.min(1_000_000, Math.round(rawPrice))) : 0;
+
+  if (!advertiserName && !businessName && !dealNotes && priceAmount <= 0 && !base) {
+    return undefined;
+  }
+  return {
+    advertiserName,
+    businessName,
+    priceAmount,
+    currency,
+    dealNotes,
+  };
+}
+
+export function sanitizeAdStats(raw: unknown, base?: AdStatsMeta): AdStatsMeta {
+  const st = raw && typeof raw === 'object' ? (raw as Partial<AdStatsMeta>) : {};
+  const updatedAt =
+    typeof st.updatedAt === 'string' && st.updatedAt.trim()
+      ? st.updatedAt.trim().slice(0, 64)
+      : base?.updatedAt;
+  return {
+    impressions: Math.max(0, Math.round(clampNum(st.impressions ?? base?.impressions, 0, 100_000_000, 0))),
+    clicks: Math.max(0, Math.round(clampNum(st.clicks ?? base?.clicks, 0, 100_000_000, 0))),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
 export function sanitizeAdUnit(raw: unknown, fallback?: AdUnitConfig): AdUnitConfig {
   const nowIso = new Date().toISOString();
   const base: AdUnitConfig = fallback || {
@@ -821,6 +890,7 @@ export function sanitizeAdUnit(raw: unknown, fallback?: AdUnitConfig): AdUnitCon
     design: buildDefaultDesign(),
     motion: buildDefaultMotion(),
     behavior: buildDefaultBehavior({ enabled: true }),
+    stats: { impressions: 0, clicks: 0 },
     draft: null,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -842,6 +912,8 @@ export function sanitizeAdUnit(raw: unknown, fallback?: AdUnitConfig): AdUnitCon
   const cleanDesign = sanitizeAdDesign(r.design, base.design);
   const cleanMotion = sanitizeAdMotion(r.motion, base.motion);
   const cleanBehavior = sanitizeAdBehavior(r.behavior, base.behavior);
+  const cleanSponsor = sanitizeAdSponsor(r.sponsor, base.sponsor);
+  const cleanStats = sanitizeAdStats(r.stats, base.stats);
 
   let cleanDraft: AdDraftSnapshot | null = null;
   if (r.draft && typeof r.draft === 'object') {
@@ -856,6 +928,7 @@ export function sanitizeAdUnit(raw: unknown, fallback?: AdUnitConfig): AdUnitCon
       design: sanitizeAdDesign(dr.design, cleanDesign),
       motion: sanitizeAdMotion(dr.motion, cleanMotion),
       behavior: sanitizeAdBehavior(dr.behavior, cleanBehavior),
+      ...(cleanSponsor || dr.sponsor ? { sponsor: sanitizeAdSponsor(dr.sponsor, cleanSponsor) } : {}),
       updatedAt: typeof dr.updatedAt === 'string' && dr.updatedAt ? dr.updatedAt.slice(0, 64) : nowIso,
     };
   }
@@ -872,6 +945,8 @@ export function sanitizeAdUnit(raw: unknown, fallback?: AdUnitConfig): AdUnitCon
     design: cleanDesign,
     motion: cleanMotion,
     behavior: cleanBehavior,
+    ...(cleanSponsor ? { sponsor: cleanSponsor } : {}),
+    stats: cleanStats,
     draft: cleanDraft,
     createdAt: typeof r.createdAt === 'string' && r.createdAt ? r.createdAt.slice(0, 64) : base.createdAt,
     updatedAt: typeof r.updatedAt === 'string' && r.updatedAt ? r.updatedAt.slice(0, 64) : nowIso,
@@ -915,7 +990,7 @@ export function buildDefaultAdUnits(legacy?: {
   const libSubtitle =
     legacy?.libraryAd?.subtitle?.trim() ||
     'أداة CROVO متوفرة للاشتراك الميسّر مع متابعة مباشرة وتأكيد يدوي عبر واتساب.';
-  const libPrice = legacy?.libraryAd?.priceText?.trim() || 'ابتداءً من 50 ج بدلاً من 100 ج';
+  const libPrice = legacy?.libraryAd?.priceText?.trim() || 'ترم واحد بـ 49 ج · المنصة كاملة بـ 99 ج · المنصتين بـ 199 ج';
   const libCta = legacy?.libraryAd?.ctaText?.trim() || 'اشترك الآن في الأداة';
   const libLink = sanitizeAdLinkUrl(legacy?.libraryAd?.ctaLink, '#subscribe');
   const libImg = sanitizeAdMediaUrl(legacy?.libraryAd?.imageUrl, '/media/crovo-promo-ad.jpg');
@@ -1080,8 +1155,10 @@ export function buildDefaultAdUnits(legacy?: {
         badgeText: 'CROVO SPACE',
         title: libTitle,
         subtitle: libSubtitle,
-        description:
-          'مكتبة حلول تعليمية منظمة تضم 87 فصلًا وأكثر من 600 سؤال في البرمجة والثقافة المالية، بالإضافة إلى أداة تساعدك على إنجاز المهام التعليمية بسرعة وكفاءة.',
+        description: (() => {
+          const stats = getPublishedCurriculumStats();
+          return `مكتبة حلول تعليمية منظمة تضم ${stats.chaptersLabel} و${stats.questionsLabel} في البرمجة والثقافة المالية، بالإضافة إلى أداة تساعدك على إنجاز المهام التعليمية بسرعة وكفاءة.`;
+        })(),
         priceText: libPrice,
         mediaType: 'image',
         mediaUrl: libImg,
@@ -1451,6 +1528,9 @@ export function resolveAdEffectiveStatus(
   if (ad.status === 'archived') {
     return { status: 'archived', label: 'مؤرشف', badgeClass: 'bg-slate-200 text-slate-700', isLive: false };
   }
+  if (ad.status === 'expired') {
+    return { status: 'expired', label: 'منتهي الصلاحية', badgeClass: 'bg-slate-200 text-slate-600', isLive: false };
+  }
   if (ad.status === 'draft') {
     return { status: 'draft', label: 'مسودة', badgeClass: 'bg-amber-100 text-amber-800', isLive: false };
   }
@@ -1465,7 +1545,7 @@ export function resolveAdEffectiveStatus(
     return { status: 'scheduled', label: 'مجدول (لم يبدأ)', badgeClass: 'bg-sky-100 text-sky-800', isLive: false };
   }
   if (Number.isFinite(endMs) && nowMs > endMs) {
-    return { status: 'archived', label: 'منتهي الصلاحية', badgeClass: 'bg-slate-200 text-slate-600', isLive: false };
+    return { status: 'expired', label: 'منتهي الصلاحية', badgeClass: 'bg-slate-200 text-slate-600', isLive: false };
   }
   return { status: 'active', label: 'نشط للزوار', badgeClass: 'bg-emerald-100 text-emerald-800', isLive: true };
 }
@@ -1529,7 +1609,7 @@ export function recordAdDismissal(adId: string, nowMs: number = Date.now()): voi
 
 export function isAdEligibleForContext(params: {
   ad: AdUnitConfig;
-  view: 'library' | 'toolDetails' | 'reviews' | 'admin';
+  view: 'library' | 'toolDetails' | 'reviews' | 'books' | 'admin';
   isMobile: boolean;
   nowMs?: number;
   elapsedSeconds?: number;
@@ -1584,10 +1664,10 @@ export function renderDynamicAdText(
   }
 ): string {
   if (!text) return '';
-  const qOffer = pricing?.qureoOfferPrice ?? 50;
-  const qOld = pricing?.qureoOldPrice ?? 100;
-  const bOffer = pricing?.bundleOfferPrice ?? 100;
-  const bOld = pricing?.bundleOldPrice ?? 200;
+  const qOffer = pricing?.qureoOfferPrice ?? 99;
+  const qOld = pricing?.qureoOldPrice ?? 99;
+  const bOffer = pricing?.bundleOfferPrice ?? 199;
+  const bOld = pricing?.bundleOldPrice ?? 199;
   const percent =
     qOld > qOffer && qOld > 0 ? Math.round(((qOld - qOffer) / qOld) * 100) : 0;
 

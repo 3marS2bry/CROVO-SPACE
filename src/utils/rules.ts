@@ -1,4 +1,6 @@
 import { Chapter, AcademicGrade, QuestionItem, SectionType } from '../types';
+import { OFFICIAL_WHATSAPP_DIGITS, sanitizeWhatsappDigits } from '../config/contact.ts';
+import { isChapterLegacyQsHidden } from './sharedCurriculumView.ts';
 
 export type OrderGrade = 'bac1' | 'bac2';
 export type PlatformChoice = 'qureo' | 'financial';
@@ -95,6 +97,9 @@ export function filterAndSortLibraryQuestions(params: {
     : [];
 
   for (const { ch, idx } of targetChapters) {
+    if (isChapterLegacyQsHidden(ch, params.section)) {
+      continue;
+    }
     ch.qs.forEach((question, qIdx) => {
       const questionKey = buildQuestionKey(params.grade, params.section, idx, qIdx);
       const copyCount = params.copyCounts[questionKey] || 0;
@@ -107,7 +112,7 @@ export function filterAndSortLibraryQuestions(params: {
       if (query) {
         const chapterLabel =
           params.section === 'js' ? `المستوى ${ch.num}` : `الفصل ${ch.num}`;
-        const haystack = `${question.q} ${question.a} ${chapterLabel} ${ch.num}`.toLowerCase();
+        const haystack = `${question.q} ${question.a} ${question.prompt || ''} ${question.explanation || ''} ${question.lessonTitle || ''} ${ch.title || ''} ${chapterLabel} ${ch.num}`.toLowerCase();
         if (!haystack.includes(query)) return;
       }
 
@@ -303,7 +308,6 @@ export function buildClientWhatsappMessage(order: {
   const gradeLabel = order.grade === 'bac1' ? 'أولى بكالوريا' : 'تانية بكالوريا';
   const cleanSection = (order.sectionDetails || '').trim();
   const cleanUser = (order.platformUsername || '').trim();
-  const cleanPass = (order.platformPassword || '').trim();
   const cleanCode = order.orderCode.replace(/^#/, '');
 
   const lines: string[] = [
@@ -323,10 +327,8 @@ export function buildClientWhatsappMessage(order: {
     lines.push(`• القسم: ${cleanSection}`);
   }
 
-  if (cleanUser || cleanPass) {
-    lines.push('', '✦ بيانات المنصة');
-    if (cleanUser) lines.push(`• اليوزر: ${cleanUser}`);
-    if (cleanPass) lines.push(`• الباسورد: ${cleanPass}`);
+  if (cleanUser) {
+    lines.push('', '✦ بيانات المنصة', `• اليوزر: ${cleanUser}`, `• حالة الحساب: مؤمن ومشفر لدى الإدارة`);
   }
 
   lines.push(
@@ -360,7 +362,7 @@ export function buildClientWhatsappUrl(
     orderCode: string;
   }
 ): string {
-  const cleanPhone = adminPhone.replace(/[^\d]/g, '') || '201550324450';
+  const cleanPhone = sanitizeWhatsappDigits(adminPhone, OFFICIAL_WHATSAPP_DIGITS);
   const message = buildClientWhatsappMessage(order);
   return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
 }

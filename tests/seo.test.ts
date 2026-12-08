@@ -70,14 +70,14 @@ test('SEO keywords.json includes all required personal, project, and educational
 
 test('Route metadata has unique titles/descriptions, indexable public pages, and strict noindex on admin', () => {
   const publicRoutes = getAllPublicSeoRoutes();
-  assert.equal(publicRoutes.length, 3);
+  assert.equal(publicRoutes.length, 7);
 
   const titles = new Set(publicRoutes.map((r) => r.title));
   const descriptions = new Set(publicRoutes.map((r) => r.description));
   const paths = new Set(publicRoutes.map((r) => r.path));
-  assert.equal(titles.size, 3);
-  assert.equal(descriptions.size, 3);
-  assert.equal(paths.size, 3);
+  assert.equal(titles.size, 7);
+  assert.equal(descriptions.size, 7);
+  assert.equal(paths.size, 7);
 
   for (const route of publicRoutes) {
     assert.ok(route.robots.includes('index'));

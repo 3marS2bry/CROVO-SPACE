@@ -289,6 +289,13 @@ export interface ValidatedCommentInput {
   moderationPending?: boolean;
   orderCode?: string;
   source?: 'standard' | 'post_whatsapp';
+  targetType?: 'general' | 'lesson';
+  targetGrade?: OrderGrade;
+  targetSection?: 'js' | 'py' | 'fin';
+  chapterNum?: number;
+  lessonOrder?: number;
+  lessonTitle?: string;
+  questionKey?: string;
   avatarImage: ValidatedImageData | null;
   attachmentImage: ValidatedImageData | null;
   attachmentBeforeImage: ValidatedImageData | null;
@@ -353,6 +360,40 @@ export function validateCommentPayload(raw: Record<string, unknown>): ValidatedC
     raw.source === 'post_whatsapp' ? 'post_whatsapp' : 'standard';
   const moderationPending = Boolean(raw.moderationPending);
 
+  const targetType: 'general' | 'lesson' =
+    raw.targetType === 'lesson' ? 'lesson' : 'general';
+  const targetGrade: OrderGrade | undefined =
+    raw.targetGrade === 'bac1' || raw.targetGrade === 'bac2' ? raw.targetGrade : undefined;
+  const targetSection: 'js' | 'py' | 'fin' | undefined =
+    raw.targetSection === 'js' || raw.targetSection === 'py' || raw.targetSection === 'fin'
+      ? raw.targetSection
+      : undefined;
+  const chapterNumRaw = Number(raw.chapterNum);
+  const chapterNum =
+    Number.isInteger(chapterNumRaw) && chapterNumRaw >= 1 && chapterNumRaw <= 200
+      ? chapterNumRaw
+      : undefined;
+  const lessonOrderRaw = Number(raw.lessonOrder);
+  const lessonOrder =
+    Number.isInteger(lessonOrderRaw) && lessonOrderRaw >= 1 && lessonOrderRaw <= 100
+      ? lessonOrderRaw
+      : undefined;
+  const lessonTitleRaw =
+    typeof raw.lessonTitle === 'string' ? raw.lessonTitle.trim().slice(0, 160) : '';
+  if (lessonTitleRaw) {
+    const ltMod = checkCommentModeration(lessonTitleRaw);
+    if (!ltMod.ok) {
+      throw new Error(ltMod.reason || 'عنوان الدرس غير صالح.');
+    }
+  }
+  const lessonTitle = lessonTitleRaw || undefined;
+  const questionKeyRaw =
+    typeof raw.questionKey === 'string' ? raw.questionKey.trim() : '';
+  const questionKey =
+    questionKeyRaw && /^[a-zA-Z0-9_-]{4,128}$/.test(questionKeyRaw)
+      ? questionKeyRaw
+      : undefined;
+
   return {
     authorName,
     grade,
@@ -363,6 +404,17 @@ export function validateCommentPayload(raw: Record<string, unknown>): ValidatedC
     moderationPending,
     ...(orderCode ? { orderCode } : {}),
     source,
+    ...(targetType === 'lesson' && chapterNum
+      ? {
+          targetType: 'lesson',
+          ...(targetGrade ? { targetGrade } : {}),
+          ...(targetSection ? { targetSection } : {}),
+          chapterNum,
+          ...(lessonOrder ? { lessonOrder } : {}),
+          ...(lessonTitle ? { lessonTitle } : {}),
+          ...(questionKey ? { questionKey } : {}),
+        }
+      : { targetType: 'general' }),
     avatarImage,
     attachmentImage: attachmentBeforeImage,
     attachmentBeforeImage,
@@ -467,3 +519,204 @@ export function formatOrderCode(clientRequestId?: string): string {
   const num = 100000 + (arr[0] % 900000);
   return `CRV-${num}`;
 }
+
+export type NewsColor = 'indigo' | 'sky' | 'emerald' | 'amber' | 'rose' | 'purple';
+export type NewsSize = 'sm' | 'md' | 'lg';
+
+export interface ValidatedNewsInput {
+  title: string;
+  content: string;
+  color: NewsColor;
+  size: NewsSize;
+  isUrgent: boolean;
+  displaySeconds: number;
+  startsAt: string | null;
+  endsAt: string | null;
+  isActive: boolean;
+}
+
+const VALID_NEWS_COLORS: Set<NewsColor> = new Set([
+  'indigo',
+  'sky',
+  'emerald',
+  'amber',
+  'rose',
+  'purple',
+]);
+const VALID_NEWS_SIZES: Set<NewsSize> = new Set(['sm', 'md', 'lg']);
+
+function parseOptionalIso(val: unknown, label: string): string | null {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val !== 'string') {
+    throw new Error(`تاريخ ${label} غير صالح.`);
+  }
+  const trimmed = val.trim().slice(0, 64);
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`تاريخ ${label} غير صالح.`);
+  }
+  return new Date(parsed).toISOString();
+}
+
+export function validateNewsPayload(raw: Record<string, unknown>): ValidatedNewsInput {
+  const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+  if (title.length < 2 || title.length > 180) {
+    throw new Error('عنوان الخبر لازم يكون بين حرفين و 180 حرف.');
+  }
+
+  const content = typeof raw.content === 'string' ? raw.content.trim() : '';
+  if (content.length < 2 || content.length > 2000) {
+    throw new Error('محتوى الخبر لازم يكون بين حرفين و 2000 حرف.');
+  }
+
+  const colorRaw = typeof raw.color === 'string' ? raw.color.trim() : 'indigo';
+  const color: NewsColor = VALID_NEWS_COLORS.has(colorRaw as NewsColor)
+    ? (colorRaw as NewsColor)
+    : 'indigo';
+
+  const sizeRaw = typeof raw.size === 'string' ? raw.size.trim() : 'md';
+  const size: NewsSize = VALID_NEWS_SIZES.has(sizeRaw as NewsSize)
+    ? (sizeRaw as NewsSize)
+    : 'md';
+
+  const isUrgent = Boolean(raw.isUrgent);
+  const rawSeconds =
+    raw.displaySeconds !== undefined && raw.displaySeconds !== null && raw.displaySeconds !== ''
+      ? Number(raw.displaySeconds)
+      : isUrgent
+      ? 12
+      : 0;
+  const displaySeconds = Number.isFinite(rawSeconds)
+    ? Math.max(0, Math.min(600, Math.round(rawSeconds)))
+    : isUrgent
+    ? 12
+    : 0;
+
+  const startsAt = parseOptionalIso(raw.startsAt, 'البداية');
+  const endsAt = parseOptionalIso(raw.endsAt, 'النهاية');
+  if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) {
+    throw new Error('تاريخ انتهاء الخبر لازم يكون بعد تاريخ البداية.');
+  }
+
+  const isActive = raw.isActive === undefined ? true : Boolean(raw.isActive);
+
+  return {
+    title,
+    content,
+    color,
+    size,
+    isUrgent,
+    displaySeconds,
+    startsAt,
+    endsAt,
+    isActive,
+  };
+}
+
+export function isNewsItemCurrentlyValid(
+  item: { isActive: boolean; startsAt?: string | null; endsAt?: string | null },
+  nowMs: number = Date.now()
+): boolean {
+  if (!item.isActive) return false;
+  if (item.startsAt) {
+    const startMs = Date.parse(item.startsAt);
+    if (Number.isFinite(startMs) && nowMs < startMs) return false;
+  }
+  if (item.endsAt) {
+    const endMs = Date.parse(item.endsAt);
+    if (Number.isFinite(endMs) && nowMs >= endMs) return false;
+  }
+  return true;
+}
+
+export type BookGrade = 'bac1' | 'bac2' | 'all';
+export type BookSubject = 'js' | 'py' | 'fin' | 'general';
+
+export interface ValidatedBookInput {
+  title: string;
+  description: string;
+  grade: BookGrade;
+  subject: BookSubject;
+  category: string;
+  coverUrl: string;
+  pdfUrl: string;
+  fileSize: string;
+  isPublished: boolean;
+  sortOrder: number;
+}
+
+export function validateBookPayload(raw: Record<string, unknown>): ValidatedBookInput {
+  const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+  if (title.length < 2 || title.length > 180) {
+    throw new Error('عنوان الكتاب أو المذكرة يجب أن يكون بين حرفين و 180 حرف.');
+  }
+
+  const description = typeof raw.description === 'string' ? raw.description.trim() : '';
+  if (description.length < 2 || description.length > 1200) {
+    throw new Error('وصف الكتاب يجب أن يكون بين حرفين و 1200 حرف.');
+  }
+
+  const gradeRaw = typeof raw.grade === 'string' ? raw.grade.trim() : 'all';
+  const grade: BookGrade = gradeRaw === 'bac1' || gradeRaw === 'bac2' ? gradeRaw : 'all';
+
+  const subjectRaw = typeof raw.subject === 'string' ? raw.subject.trim() : 'general';
+  const subject: BookSubject =
+    subjectRaw === 'js' || subjectRaw === 'py' || subjectRaw === 'fin' ? subjectRaw : 'general';
+
+  const category = typeof raw.category === 'string' ? raw.category.trim().slice(0, 60) : '';
+
+  const coverUrlRaw = typeof raw.coverUrl === 'string' ? raw.coverUrl.trim() : '';
+  let coverUrl = '';
+  if (coverUrlRaw) {
+    if (
+      coverUrlRaw.startsWith('https://') ||
+      coverUrlRaw.startsWith('http://') ||
+      coverUrlRaw.startsWith('/') ||
+      /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(coverUrlRaw)
+    ) {
+      if (coverUrlRaw.length > 220_000) {
+        throw new Error('حجم صورة الغلاف كبير جداً.');
+      }
+      coverUrl = coverUrlRaw;
+    } else {
+      throw new Error('رابط صورة الغلاف غير صالح.');
+    }
+  }
+
+  const pdfUrlRaw = typeof raw.pdfUrl === 'string' ? raw.pdfUrl.trim() : '';
+  if (!pdfUrlRaw) {
+    throw new Error('يرجى إدخال رابط ملف PDF أو رفع ملف PDF.');
+  }
+  const isPdfDataUrl = /^data:application\/pdf;base64,[A-Za-z0-9+/=]+$/.test(pdfUrlRaw);
+  const isHttpOrLocalUrl =
+    pdfUrlRaw.startsWith('https://') || pdfUrlRaw.startsWith('http://') || pdfUrlRaw.startsWith('/');
+  if (!isPdfDataUrl && !isHttpOrLocalUrl) {
+    throw new Error('صيغة رابط أو ملف PDF غير صالحة.');
+  }
+  if (isPdfDataUrl && pdfUrlRaw.length > 760_000) {
+    throw new Error('حجم ملف PDF المرفوع مباشرة يتجاوز الحد المسموح (550 كيلوبايت). استخدم رابطاً خارجياً للكتب الكبيرة.');
+  }
+  if (isHttpOrLocalUrl && pdfUrlRaw.length > 1000) {
+    throw new Error('رابط ملف PDF طويل جداً.');
+  }
+
+  const fileSize = typeof raw.fileSize === 'string' ? raw.fileSize.trim().slice(0, 32) : '';
+  const isPublished = raw.isPublished === undefined ? true : Boolean(raw.isPublished);
+  const rawOrder = Number(raw.sortOrder ?? 10);
+  const sortOrder = Number.isFinite(rawOrder) ? Math.max(0, Math.min(9999, Math.round(rawOrder))) : 10;
+
+  return {
+    title,
+    description,
+    grade,
+    subject,
+    category,
+    coverUrl,
+    pdfUrl: pdfUrlRaw,
+    fileSize,
+    isPublished,
+    sortOrder,
+  };
+}
+

@@ -11,6 +11,7 @@ import {
 } from '../utils/adSystem';
 import { AdIcon } from './ads/AdIcon';
 import { triggerAdCtaLink } from './ads/AdUnitRenderer';
+import { BUNDLE_PLATFORMS_PRICE, FULL_PLATFORM_PRICE } from '../config/prices';
 
 interface HeroPromoSectionProps {
   config: PublicConfig | null;
@@ -73,7 +74,7 @@ export const HeroPromoSection: React.FC<HeroPromoSectionProps> = ({
     }
   }, [forceAdUnit]);
 
-  if (!forceAdUnit && config && !config.heroPromo.enabled) {
+  if (!forceAdUnit && config?.heroPromo && !config.heroPromo.enabled) {
     return null;
   }
 
@@ -91,25 +92,29 @@ export const HeroPromoSection: React.FC<HeroPromoSectionProps> = ({
     if (unit.behavior.deviceTarget === 'desktop' && isMobileViewport) return null;
   }
 
-  const offerActive = config?.offerActive ?? true;
-  const qureoPrice = offerActive ? config?.qureoOfferPrice ?? 50 : config?.qureoOldPrice ?? 100;
-  const qureoOld = config?.qureoOldPrice ?? 100;
-  const bundlePrice = offerActive ? config?.bundleOfferPrice ?? 100 : config?.bundleOldPrice ?? 200;
+  const offerActive = config?.offerActive ?? false;
+  const qureoPrice = offerActive
+    ? config?.qureoOfferPrice ?? FULL_PLATFORM_PRICE
+    : config?.qureoOldPrice ?? FULL_PLATFORM_PRICE;
+  const qureoOld = config?.qureoOldPrice ?? FULL_PLATFORM_PRICE;
+  const bundlePrice = offerActive
+    ? config?.bundleOfferPrice ?? BUNDLE_PLATFORMS_PRICE
+    : config?.bundleOldPrice ?? BUNDLE_PLATFORMS_PRICE;
 
   const pricingVars = {
     qureoOfferPrice: qureoPrice,
     qureoOldPrice: qureoOld,
     bundleOfferPrice: bundlePrice,
-    bundleOldPrice: config?.bundleOldPrice ?? 200,
+    bundleOldPrice: config?.bundleOldPrice ?? BUNDLE_PLATFORMS_PRICE,
   };
 
   const title = renderDynamicAdText(
-    unit.content.title || config?.heroPromo.title || 'أداة CROVO الذكية — حل سريع ومنظّم لفصول المنصة بمحاكاة بشرية',
+    unit.content.title || config?.heroPromo?.title || 'أداة CROVO الذكية — حل سريع ومنظّم لفصول المنصة بمحاكاة بشرية',
     pricingVars
   );
   const subtitle = renderDynamicAdText(
     unit.content.subtitle ||
-      config?.heroPromo.subtitle ||
+      config?.heroPromo?.subtitle ||
       'بدل ما تقضي ساعات في النسخ والحل سؤال بسؤال، أداتي بتشتغل بهدوء وتحل لك منصة QUREO أو الثقافة المالية بأمان وتشفير لبياناتك.',
     pricingVars
   );
@@ -206,6 +211,8 @@ export const HeroPromoSection: React.FC<HeroPromoSectionProps> = ({
               src={customBg}
               alt=""
               aria-hidden="true"
+              loading="lazy"
+              decoding="async"
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             />
             <div
@@ -259,7 +266,13 @@ export const HeroPromoSection: React.FC<HeroPromoSectionProps> = ({
 
             {content.mediaType === 'image' && mediaUrl && (
               <div className="w-full max-w-sm rounded-2xl overflow-hidden border border-white/40">
-                <img src={mediaUrl} alt={title} className="w-full h-36 object-cover" />
+                <img
+                  src={mediaUrl}
+                  alt={title}
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-36 object-cover"
+                />
               </div>
             )}
 

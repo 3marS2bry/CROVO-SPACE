@@ -192,6 +192,23 @@ function appendQuery(url: string, extraQuery: string): string {
   return url.includes('?') ? `${url}&${extraQuery}` : `${url}?${extraQuery}`;
 }
 
+const FIRESTORE_REST_TIMEOUT_MS = 8500;
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const fetchPromise = fetch(url, init);
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new FirestoreHttpError(504, 'DEADLINE_EXCEEDED', 'Firestore REST request timed out'));
+    }, FIRESTORE_REST_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function parseErrorResponse(res: Response): Promise<FirestoreHttpError> {
   let code = `HTTP_${res.status}`;
   let message = `Firestore REST error (${res.status})`;
@@ -214,7 +231,7 @@ export async function getDoc<T = Record<string, unknown>>(
   const { querySuffix, headers } = buildAuthFetchOptions(cfg, auth);
   const url = appendQuery(`${getFirestoreBaseUrl(cfg)}/${cleanPath}`, querySuffix);
 
-  const res = await fetch(url, { method: 'GET', headers });
+  const res = await fetchWithTimeout(url, { method: 'GET', headers });
   if (res.status === 404) return null;
   if (!res.ok) throw await parseErrorResponse(res);
   const raw = (await res.json()) as FirestoreRawDocument;
@@ -261,7 +278,7 @@ export async function listCollection<T = Record<string, unknown>>(
       };
     }
 
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
       headers,
       body: JSON.stringify({ structuredQuery }),
@@ -304,6 +321,8 @@ export async function runQuery<T = Record<string, unknown>>(
   collectionId: string,
   options?: {
     filters?: StructuredQueryFilter[];
+    orderBy?: Array<{ fieldPath: string; direction?: 'ASCENDING' | 'DESCENDING' }>;
+    allDescendants?: boolean;
     limit?: number;
   },
   auth?: FirestoreAuth
@@ -312,9 +331,16 @@ export async function runQuery<T = Record<string, unknown>>(
   const url = appendQuery(`${getFirestoreBaseUrl(cfg)}:runQuery`, querySuffix);
 
   const structuredQuery: Record<string, unknown> = {
-    from: [{ collectionId }],
+    from: [{ collectionId, ...(options?.allDescendants ? { allDescendants: true } : {}) }],
     limit: Math.min(1000, Math.max(1, options?.limit || 200)),
   };
+
+  if (options?.orderBy && options.orderBy.length > 0) {
+    structuredQuery.orderBy = options.orderBy.map((o) => ({
+      field: { fieldPath: o.fieldPath },
+      direction: o.direction === 'DESCENDING' ? 'DESCENDING' : 'ASCENDING',
+    }));
+  }
 
   const filters = options?.filters || [];
   if (filters.length === 1) {
@@ -341,7 +367,7 @@ export async function runQuery<T = Record<string, unknown>>(
     };
   }
 
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: 'POST',
     headers,
     body: JSON.stringify({ structuredQuery }),
@@ -364,6 +390,7 @@ export interface CommitWriteInput {
   updateMask?: string[];
   serverTimeFields?: string[];
   exists?: boolean;
+  updateTime?: string;
   isDelete?: boolean;
 }
 
@@ -382,7 +409,9 @@ export async function commitWrites(
 
     if (w.isDelete) {
       const delEntry: Record<string, unknown> = { delete: fullName };
-      if (typeof w.exists === 'boolean') {
+      if (w.updateTime) {
+        delEntry.currentDocument = { updateTime: w.updateTime };
+      } else if (typeof w.exists === 'boolean') {
         delEntry.currentDocument = { exists: w.exists };
       }
       return delEntry;
@@ -397,7 +426,9 @@ export async function commitWrites(
     if (w.updateMask && w.updateMask.length > 0) {
       entry.updateMask = { fieldPaths: w.updateMask };
     }
-    if (typeof w.exists === 'boolean') {
+    if (w.updateTime) {
+      entry.currentDocument = { updateTime: w.updateTime };
+    } else if (typeof w.exists === 'boolean') {
       entry.currentDocument = { exists: w.exists };
     }
     if (w.serverTimeFields && w.serverTimeFields.length > 0) {
@@ -410,7 +441,7 @@ export async function commitWrites(
   });
 
   const url = appendQuery(`${getFirestoreBaseUrl(cfg)}:commit`, querySuffix);
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: 'POST',
     headers,
     body: JSON.stringify({ writes: formattedWrites }),
@@ -496,7 +527,7 @@ export async function deleteDoc(
   const cleanPath = docPath.replace(/^\/+/, '');
   const { querySuffix, headers } = buildAuthFetchOptions(cfg, auth);
   const url = appendQuery(`${getFirestoreBaseUrl(cfg)}/${cleanPath}`, querySuffix);
-  const res = await fetch(url, { method: 'DELETE', headers });
+  const res = await fetchWithTimeout(url, { method: 'DELETE', headers });
   if (res.status === 404) return;
   if (!res.ok) throw await parseErrorResponse(res);
 }
@@ -505,10 +536,29 @@ export async function checkFirestoreHealth(cfg: FirestoreConfig): Promise<{ ok: 
   const started = Date.now();
   const { querySuffix, headers } = buildAuthFetchOptions(cfg, { apiKey: cfg.apiKey });
   const url = appendQuery(`${getFirestoreBaseUrl(cfg)}/site_config/public`, querySuffix);
-  const res = await fetch(url, { method: 'GET', headers });
+  const res = await fetchWithTimeout(url, { method: 'GET', headers });
   const latencyMs = Date.now() - started;
   if (res.status === 200 || res.status === 404) {
     return { ok: true, latencyMs };
   }
   throw await parseErrorResponse(res);
 }
+
+export async function listCollectionGroup<T = Record<string, unknown>>(
+  cfg: FirestoreConfig,
+  collectionId: string,
+  auth?: FirestoreAuth,
+  _options?: { pageSize?: number },
+  queryOptions?: { maxDocs?: number }
+): Promise<Array<FirestoreDoc<T>>> {
+  return runQuery<T>(
+    cfg,
+    collectionId,
+    {
+      allDescendants: true,
+      limit: Math.min(2000, Math.max(1, queryOptions?.maxDocs || 1000)),
+    },
+    auth
+  );
+}
+

@@ -6,12 +6,14 @@ import {
   signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
 } from 'firebase/auth';
 import {
   Timestamp,
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -36,8 +38,10 @@ import {
   handleFirestoreError,
   prewarmGoogleAuth,
 } from '../firebase';
+import type { BookItem, NewsColor, NewsItemRecord, NewsSize } from '../types';
 import type {
   AdminPollItem,
+  AdminPollVoteItem,
   AdminUserItem,
   AuthUser,
   CommentItem,
@@ -46,6 +50,16 @@ import type {
   PublicConfig,
   QuestionStatsResponse,
 } from './api';
+import {
+  OFFICIAL_WHATSAPP_DIGITS,
+  resolveOptionalTelegramGroupUrl,
+  resolvePaymentWalletNumber,
+  resolveTelegramChannelUrl,
+  resolveTelegramContactUrl,
+  sanitizeOptionalBackupWhatsappDigits,
+  sanitizeOptionalTelegramGroupUrl,
+  sanitizeWhatsappDigits,
+} from '../config/contact';
 
 function isValidFirestoreId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id);
@@ -649,7 +663,22 @@ export async function signInWithGoogleCloud(preferredGrade: 'bac1' | 'bac2' = 'b
     // ignore GIS cancel errors
   }
   try {
-    const credential = await signInWithPopup(auth, googleProvider);
+    let credential;
+    try {
+      credential = await signInWithPopup(auth, googleProvider);
+    } catch (popupErr: unknown) {
+      const msg = popupErr instanceof Error ? popupErr.message : String(popupErr || '');
+      if (
+        msg.includes('Pending promise was never set') ||
+        msg.includes('auth/popup-closed-by-user') ||
+        msg.includes('auth/popup-blocked') ||
+        msg.includes('auth/cancelled-popup-request')
+      ) {
+        await signInWithRedirect(auth, googleProvider);
+        return new Promise(() => {}); // Will redirect away
+      }
+      throw popupErr;
+    }
     if (!credential.user.emailVerified) {
       throw new Error('حساب Google غير موثق البريد الإلكتروني.');
     }
@@ -692,83 +721,36 @@ export function subscribeFirebaseAuth(
 
 let sharedToolCount = 0;
 let hasSharedToolCount = false;
-const toolCountSubscribers = new Set<(count: number) => void>();
-let sharedToolCounterUnsub: (() => void) | null = null;
-
-function subscribeSharedToolCounter(cb: (count: number) => void): () => void {
-  toolCountSubscribers.add(cb);
-  if (hasSharedToolCount) {
-    cb(sharedToolCount);
-  }
-  if (!sharedToolCounterUnsub) {
-    sharedToolCounterUnsub = onSnapshot(
-      doc(db, 'counters', 'tool'),
-      (snap) => {
-        if (snap.exists()) {
-          const raw = Number(snap.data().count);
-          sharedToolCount = Number.isFinite(raw) && raw >= 0 ? raw : 0;
-        } else {
-          sharedToolCount = 0;
-        }
-        hasSharedToolCount = true;
-        for (const fn of toolCountSubscribers) {
-          try {
-            fn(sharedToolCount);
-          } catch {
-            // ignore subscriber error
-          }
-        }
-      },
-      (err) => {
-        if (!isOfflineUnavailableOrQuotaError(err)) {
-          handleFirestoreError(err, OperationType.GET, 'counters/tool');
-        }
-      }
-    );
-  }
-
-  return () => {
-    toolCountSubscribers.delete(cb);
-    if (toolCountSubscribers.size === 0 && sharedToolCounterUnsub) {
-      sharedToolCounterUnsub();
-      sharedToolCounterUnsub = null;
-    }
-  };
-}
 
 export function subscribeToolLikesCloud(
   uid: string | null,
   onUpdate: (state: { count: number; liked: boolean }) => void
 ): () => void {
-  let latestCount = hasSharedToolCount ? sharedToolCount : 0;
-  let latestLiked = false;
-  const emit = () => onUpdate({ count: latestCount, liked: latestLiked });
-
-  const unsubCounter = subscribeSharedToolCounter((count) => {
-    latestCount = count;
-    emit();
-  });
-
+  let active = true;
   const verifiedUid = resolveVerifiedUid(uid);
-  let unsubLike: (() => void) | null = null;
-  if (verifiedUid) {
-    unsubLike = onSnapshot(
-      doc(db, 'tool_likes', verifiedUid),
-      (snap) => {
-        latestLiked = snap.exists();
-        emit();
-      },
-      (err) => {
-        if (!isOfflineUnavailableOrQuotaError(err)) {
-          handleFirestoreError(err, OperationType.GET, `tool_likes/${verifiedUid}`);
-        }
+
+  void (async () => {
+    try {
+      const [counterSnap, likeSnap] = await Promise.all([
+        getDoc(doc(db, 'counters', 'tool')),
+        verifiedUid ? getDoc(doc(db, 'tool_likes', verifiedUid)) : Promise.resolve(null),
+      ]);
+      if (!active) return;
+      sharedToolCount = counterSnap.exists() ? Math.max(0, Number(counterSnap.data().count || 0)) : 0;
+      hasSharedToolCount = true;
+      onUpdate({
+        count: sharedToolCount,
+        liked: Boolean(likeSnap && likeSnap.exists()),
+      });
+    } catch {
+      if (hasSharedToolCount && active) {
+        onUpdate({ count: sharedToolCount, liked: false });
       }
-    );
-  }
+    }
+  })();
 
   return () => {
-    unsubCounter();
-    if (unsubLike) unsubLike();
+    active = false;
   };
 }
 
@@ -873,81 +855,54 @@ export async function toggleToolLikeCloud(
 
 // ==================== COMMENTS & REVIEWS (FIRESTORE) ====================
 
+let likesCollectionGroupUnsupportedUntil = 0;
+
+function sortCloudCommentsByLikesThenNewest(items: CommentItem[]): CommentItem[] {
+  return items.sort((a, b) => {
+    const likesDiff = (b.likesCount || 0) - (a.likesCount || 0);
+    if (likesDiff !== 0) return likesDiff;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+}
+
+async function fetchLikedCommentIdsCloud(verifiedUid: string): Promise<Set<string>> {
+  const likedSet = new Set<string>();
+  if (!verifiedUid || Date.now() < likesCollectionGroupUnsupportedUntil) {
+    return likedSet;
+  }
+  try {
+    const snap = await getDocs(
+      query(collectionGroup(db, 'likes'), where('userId', '==', verifiedUid), limit(200))
+    );
+    for (const d of snap.docs) {
+      const data = d.data();
+      const cid =
+        typeof data.commentId === 'string' && data.commentId
+          ? data.commentId
+          : d.ref.parent.parent?.id || '';
+      if (cid) likedSet.add(cid);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/index|failed-precondition|permission/i.test(msg)) {
+      likesCollectionGroupUnsupportedUntil = Date.now() + 10 * 60_000;
+    }
+  }
+  return likedSet;
+}
+
 export function subscribeCloudComments(
   currentUid: string | null,
   onUpdate: (comments: CommentItem[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const q = query(
-    collection(db, 'comments'),
-    where('status', '==', 'approved'),
-    limit(200)
-  );
-
-  const verifiedUid = resolveVerifiedUid(currentUid);
-
-  return onSnapshot(
-    q,
-    async (snapshot) => {
-      try {
-        const docs = snapshot.docs.map((d) => ({ id: d.id, data: d.data() }));
-
-        const likedSet = new Set<string>();
-        if (verifiedUid && docs.length > 0) {
-          const checks = await Promise.all(
-            docs.map(async (item) => {
-              try {
-                const snap = await getDoc(doc(db, 'comments', item.id, 'likes', verifiedUid));
-                return snap.exists() ? item.id : null;
-              } catch {
-                return null;
-              }
-            })
-          );
-          for (const likedId of checks) {
-            if (likedId) likedSet.add(likedId);
-          }
-        }
-
-        const mapped: CommentItem[] = docs
-          .map(({ id, data }) => {
-            const beforeUrl =
-              typeof data.attachmentBeforeDataUrl === 'string' && data.attachmentBeforeDataUrl
-                ? data.attachmentBeforeDataUrl
-                : null;
-            const afterUrl =
-              typeof data.attachmentAfterDataUrl === 'string' && data.attachmentAfterDataUrl
-                ? data.attachmentAfterDataUrl
-                : null;
-            return {
-              id,
-              authorName: String(data.authorName || ''),
-              grade: String(data.grade || 'تانية بكالوريا'),
-              rating: Number(data.rating || 5),
-              content: String(data.content || ''),
-              avatarUrl: typeof data.avatarDataUrl === 'string' ? data.avatarDataUrl : null,
-              attachmentUrl: beforeUrl,
-              attachmentBeforeUrl: beforeUrl,
-              attachmentAfterUrl: afterUrl,
-              contactPhone: null,
-              showContactPublicly: false,
-              isVerified: Boolean(data.isVerified),
-              isOwner: Boolean(verifiedUid && data.authorUid === verifiedUid),
-              likesCount: Math.max(0, Number(data.likesCount || 0)),
-              hasLiked: likedSet.has(id),
-              createdAt: toIsoString(data.createdAt),
-              updatedAt: data.updatedAt ? toIsoString(data.updatedAt) : null,
-              source: 'cloud' as const,
-            };
-          })
-          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-
-        onUpdate(mapped);
-      } catch (err) {
-        if (onError) onError(err instanceof Error ? err : new Error(String(err)));
-      }
-    },
-    (err) => {
+  let active = true;
+  void fetchApprovedCommentsCloudOneShot(currentUid)
+    .then((mapped) => {
+      if (active) onUpdate(mapped);
+    })
+    .catch((err) => {
+      if (!active) return;
       if (isOfflineUnavailableOrQuotaError(err)) {
         if (onError) onError(err instanceof Error ? err : new Error(String(err)));
         return;
@@ -957,53 +912,70 @@ export function subscribeCloudComments(
       } catch (wrapped) {
         if (onError && wrapped instanceof Error) onError(wrapped);
       }
-    }
-  );
+    });
+
+  return () => {
+    active = false;
+  };
 }
 
 export async function fetchApprovedCommentsCloudOneShot(
   currentUid?: string | null
 ): Promise<CommentItem[]> {
+  const verifiedUid = resolveVerifiedUid(currentUid || null);
   const q = query(
     collection(db, 'comments'),
     where('status', '==', 'approved'),
-    limit(100)
+    limit(200)
   );
-  const snapshot = await getDocs(q);
-  const verifiedUid = resolveVerifiedUid(currentUid || null);
-  return snapshot.docs
-    .map((d) => {
-      const data = d.data();
-      const beforeUrl =
-        typeof data.attachmentBeforeDataUrl === 'string' && data.attachmentBeforeDataUrl
-          ? data.attachmentBeforeDataUrl
-          : null;
-      const afterUrl =
-        typeof data.attachmentAfterDataUrl === 'string' && data.attachmentAfterDataUrl
-          ? data.attachmentAfterDataUrl
-          : null;
-      return {
-        id: d.id,
-        authorName: String(data.authorName || ''),
-        grade: String(data.grade || 'تانية بكالوريا'),
-        rating: Number(data.rating || 5),
-        content: String(data.content || ''),
-        avatarUrl: typeof data.avatarDataUrl === 'string' ? data.avatarDataUrl : null,
-        attachmentUrl: beforeUrl,
-        attachmentBeforeUrl: beforeUrl,
-        attachmentAfterUrl: afterUrl,
-        contactPhone: null,
-        showContactPublicly: false,
-        isVerified: Boolean(data.isVerified),
-        isOwner: Boolean(verifiedUid && data.authorUid === verifiedUid),
-        likesCount: Math.max(0, Number(data.likesCount || 0)),
-        hasLiked: false,
-        createdAt: toIsoString(data.createdAt),
-        updatedAt: data.updatedAt ? toIsoString(data.updatedAt) : null,
-        source: 'cloud' as const,
-      };
-    })
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const [snapshot, likedSet] = await Promise.all([
+    getDocs(q),
+    verifiedUid ? fetchLikedCommentIdsCloud(verifiedUid) : Promise.resolve(new Set<string>()),
+  ]);
+
+  const mapped: CommentItem[] = snapshot.docs.map((d) => {
+    const data = d.data();
+    const beforeUrl =
+      typeof data.attachmentBeforeDataUrl === 'string' && data.attachmentBeforeDataUrl
+        ? data.attachmentBeforeDataUrl
+        : null;
+    const afterUrl =
+      typeof data.attachmentAfterDataUrl === 'string' && data.attachmentAfterDataUrl
+        ? data.attachmentAfterDataUrl
+        : null;
+    return {
+      id: d.id,
+      authorName: String(data.authorName || ''),
+      grade: String(data.grade || 'تانية بكالوريا'),
+      rating: Number(data.rating || 5),
+      content: String(data.content || ''),
+      avatarUrl: typeof data.avatarDataUrl === 'string' ? data.avatarDataUrl : null,
+      attachmentUrl: beforeUrl,
+      attachmentBeforeUrl: beforeUrl,
+      attachmentAfterUrl: afterUrl,
+      contactPhone: null,
+      showContactPublicly: false,
+      isVerified: Boolean(data.isVerified),
+      isOwner: Boolean(verifiedUid && data.authorUid === verifiedUid),
+      likesCount: Math.max(0, Number(data.likesCount || 0)),
+      hasLiked: likedSet.has(d.id),
+      targetType: data.targetType === 'lesson' ? ('lesson' as const) : ('general' as const),
+      targetGrade: data.targetGrade === 'bac1' || data.targetGrade === 'bac2' ? data.targetGrade : null,
+      targetSection:
+        data.targetSection === 'js' || data.targetSection === 'py' || data.targetSection === 'fin'
+          ? data.targetSection
+          : null,
+      chapterNum: typeof data.chapterNum === 'number' ? data.chapterNum : null,
+      lessonOrder: typeof data.lessonOrder === 'number' ? data.lessonOrder : null,
+      lessonTitle: typeof data.lessonTitle === 'string' ? data.lessonTitle : null,
+      questionKey: typeof data.questionKey === 'string' ? data.questionKey : null,
+      createdAt: toIsoString(data.createdAt),
+      updatedAt: data.updatedAt ? toIsoString(data.updatedAt) : null,
+      source: 'cloud' as const,
+    };
+  });
+
+  return sortCloudCommentsByLikesThenNewest(mapped);
 }
 
 export async function createCloudComment(
@@ -1015,6 +987,13 @@ export async function createCloudComment(
     rating: number;
     content: string;
     contactPhone?: string;
+    targetType?: 'general' | 'lesson';
+    targetGrade?: 'bac1' | 'bac2';
+    targetSection?: 'js' | 'py' | 'fin';
+    chapterNum?: number;
+    lessonOrder?: number;
+    lessonTitle?: string;
+    questionKey?: string;
     avatarDataUrl?: string | null;
     attachmentBeforeDataUrl?: string | null;
     attachmentAfterDataUrl?: string | null;
@@ -1042,6 +1021,13 @@ export async function createCloudComment(
 
   const id = payload.id && isValidFirestoreId(payload.id) ? payload.id : generateCloudId('cmt');
   const commentRef = doc(db, 'comments', id);
+  const isLessonTarget =
+    payload.targetType === 'lesson' &&
+    typeof payload.chapterNum === 'number' &&
+    Number.isInteger(payload.chapterNum) &&
+    payload.chapterNum >= 1 &&
+    payload.chapterNum <= 200;
+
   const docBody: Record<string, unknown> = {
     id,
     authorUid: verifiedUid,
@@ -1053,16 +1039,58 @@ export async function createCloudComment(
     status: 'approved',
     likesCount: 0,
     reportsCount: 0,
+    targetType: isLessonTarget ? 'lesson' : 'general',
     createdAt: serverTimestamp(),
   };
 
-  if (payload.avatarDataUrl && payload.avatarDataUrl.length <= 120000) {
+  if (isLessonTarget) {
+    docBody.chapterNum = Math.round(payload.chapterNum!);
+    if (payload.targetGrade === 'bac1' || payload.targetGrade === 'bac2') {
+      docBody.targetGrade = payload.targetGrade;
+    }
+    if (payload.targetSection === 'js' || payload.targetSection === 'py' || payload.targetSection === 'fin') {
+      docBody.targetSection = payload.targetSection;
+    }
+    if (
+      typeof payload.lessonOrder === 'number' &&
+      Number.isInteger(payload.lessonOrder) &&
+      payload.lessonOrder >= 1 &&
+      payload.lessonOrder <= 100
+    ) {
+      docBody.lessonOrder = Math.round(payload.lessonOrder);
+    }
+    if (typeof payload.lessonTitle === 'string' && payload.lessonTitle.trim()) {
+      const cleanLessonTitle = payload.lessonTitle.trim().slice(0, 160);
+      if (/https?:\/\/|www\./i.test(cleanLessonTitle)) {
+        throw new Error('ممنوع إضافة روابط خارجية داخل التعليقات.');
+      }
+      docBody.lessonTitle = cleanLessonTitle;
+    }
+    if (typeof payload.questionKey === 'string' && /^[a-zA-Z0-9_-]{4,128}$/.test(payload.questionKey.trim())) {
+      docBody.questionKey = payload.questionKey.trim();
+    }
+  }
+
+  const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+  if (
+    payload.avatarDataUrl &&
+    payload.avatarDataUrl.length <= 120000 &&
+    SAFE_IMAGE_DATA_URL_RE.test(payload.avatarDataUrl)
+  ) {
     docBody.avatarDataUrl = payload.avatarDataUrl;
   }
-  if (payload.attachmentBeforeDataUrl && payload.attachmentBeforeDataUrl.length <= 320000) {
+  if (
+    payload.attachmentBeforeDataUrl &&
+    payload.attachmentBeforeDataUrl.length <= 320000 &&
+    SAFE_IMAGE_DATA_URL_RE.test(payload.attachmentBeforeDataUrl)
+  ) {
     docBody.attachmentBeforeDataUrl = payload.attachmentBeforeDataUrl;
   }
-  if (payload.attachmentAfterDataUrl && payload.attachmentAfterDataUrl.length <= 320000) {
+  if (
+    payload.attachmentAfterDataUrl &&
+    payload.attachmentAfterDataUrl.length <= 320000 &&
+    SAFE_IMAGE_DATA_URL_RE.test(payload.attachmentAfterDataUrl)
+  ) {
     docBody.attachmentAfterDataUrl = payload.attachmentAfterDataUrl;
   }
 
@@ -1105,6 +1133,13 @@ export async function createCloudComment(
     isOwner: true,
     likesCount: 0,
     hasLiked: false,
+    targetType: isLessonTarget ? 'lesson' : 'general',
+    targetGrade: (docBody.targetGrade as 'bac1' | 'bac2') || null,
+    targetSection: (docBody.targetSection as 'js' | 'py' | 'fin') || null,
+    chapterNum: typeof docBody.chapterNum === 'number' ? docBody.chapterNum : null,
+    lessonOrder: typeof docBody.lessonOrder === 'number' ? docBody.lessonOrder : null,
+    lessonTitle: typeof docBody.lessonTitle === 'string' ? docBody.lessonTitle : null,
+    questionKey: typeof docBody.questionKey === 'string' ? docBody.questionKey : null,
     createdAt: nowIso,
     updatedAt: null,
     source: 'cloud',
@@ -1304,20 +1339,40 @@ function stripUndefinedDeep<T>(val: T): T {
 export function subscribeSiteConfigCloud(
   onUpdate: (partialConfig: Partial<PublicConfig>) => void
 ): () => void {
-  return onSnapshot(
-    doc(db, 'site_config', 'public'),
-    (snap) => {
-      if (!snap.exists()) return;
+  let active = true;
+  void getDoc(doc(db, 'site_config', 'public'))
+    .then((snap) => {
+      if (!active || !snap.exists()) return;
       const d = snap.data();
       const partial: Partial<PublicConfig> = {
-        qureoOldPrice: Number(d.qureoOldPrice || 100),
-        qureoOfferPrice: Number(d.qureoOfferPrice || 50),
-        bundleOldPrice: Number(d.bundleOldPrice || 200),
-        bundleOfferPrice: Number(d.bundleOfferPrice || 100),
-        offerEndsAt: typeof d.offerEndsAt === 'string' ? d.offerEndsAt : new Date(Date.now() + 48 * 3600_000).toISOString(),
-        adminWhatsappDisplay: typeof d.whatsappNumber === 'string' ? d.whatsappNumber : '201000000000',
+        qureoOldPrice: Number(d.qureoOldPrice || 99),
+        qureoOfferPrice: Number(d.qureoOfferPrice || 99),
+        bundleOldPrice: Number(d.bundleOldPrice || 199),
+        bundleOfferPrice: Number(d.bundleOfferPrice || 199),
+        offerEndsAt: typeof d.offerEndsAt === 'string' ? d.offerEndsAt : new Date(Date.now() - 3600_000).toISOString(),
+        adminWhatsappDisplay: sanitizeWhatsappDigits(
+          typeof d.whatsappNumber === 'string' ? d.whatsappNumber : undefined,
+          OFFICIAL_WHATSAPP_DIGITS
+        ),
+        paymentWalletNumber: resolvePaymentWalletNumber({
+          paymentWalletNumber: typeof d.paymentWalletNumber === 'string' ? d.paymentWalletNumber : undefined,
+        }),
+        backupWhatsappEnabled: Boolean(d.backupWhatsappEnabled),
+        backupWhatsappNumber: sanitizeOptionalBackupWhatsappDigits(
+          typeof d.backupWhatsappNumber === 'string' ? d.backupWhatsappNumber : undefined
+        ),
+        telegramChannelUrl: resolveTelegramChannelUrl({
+          telegramChannelUrl: typeof d.telegramChannelUrl === 'string' ? d.telegramChannelUrl : undefined,
+        }),
+        telegramContactUrl: resolveTelegramContactUrl({
+          telegramContactUrl: typeof d.telegramContactUrl === 'string' ? d.telegramContactUrl : undefined,
+        }),
+        telegramGroupUrl: resolveOptionalTelegramGroupUrl({
+          telegramGroupUrl: typeof d.telegramGroupUrl === 'string' ? d.telegramGroupUrl : undefined,
+        }),
         notificationsEnabled: typeof d.notificationsEnabled === 'boolean' ? d.notificationsEnabled : true,
         notificationsIntervalDays: Number(d.notificationsIntervalDays || 3),
+        competitionMode: Boolean(d.competitionMode),
       };
       if (d.promoBanner && typeof d.promoBanner === 'object') {
         partial.promoBanner = d.promoBanner as PublicConfig['promoBanner'];
@@ -1335,11 +1390,13 @@ export function subscribeSiteConfigCloud(
         partial.toolVideos = d.toolVideos as PublicConfig['toolVideos'];
       }
       onUpdate(partial);
-    },
-    () => {
+    })
+    .catch(() => {
       // Ignore read errors silently
-    }
-  );
+    });
+  return () => {
+    active = false;
+  };
 }
 
 export async function syncSiteConfigToCloud(
@@ -1351,10 +1408,16 @@ export async function syncSiteConfigToCloud(
 ): Promise<void> {
   if (!auth.currentUser) return;
   try {
-    const rawWhatsapp = String(config.whatsappNumber || config.adminWhatsappDisplay || '201000000000')
-      .replace(/\D/g, '')
-      .slice(0, 24);
-    const safeWhatsapp = rawWhatsapp.length >= 6 ? rawWhatsapp : '201000000000';
+    const safeWhatsapp = sanitizeWhatsappDigits(
+      config.whatsappNumber || config.adminWhatsappDisplay,
+      OFFICIAL_WHATSAPP_DIGITS
+    );
+    const safePaymentWallet = resolvePaymentWalletNumber(config);
+    const safeBackupWhatsapp = sanitizeOptionalBackupWhatsappDigits(config.backupWhatsappNumber);
+    const safeBackupEnabled = Boolean(config.backupWhatsappEnabled && safeBackupWhatsapp);
+    const safeTelegramChannel = resolveTelegramChannelUrl(config);
+    const safeTelegramContact = resolveTelegramContactUrl(config);
+    const safeTelegramGroup = sanitizeOptionalTelegramGroupUrl(config.telegramGroupUrl);
 
     const cleanLibAd = config.libraryAd ? stripUndefinedDeep({ ...config.libraryAd }) : undefined;
     if (cleanLibAd && typeof cleanLibAd.imageUrl === 'string' && cleanLibAd.imageUrl.length > 350_000) {
@@ -1363,15 +1426,22 @@ export async function syncSiteConfigToCloud(
 
     const payload: Record<string, unknown> = {
       id: 'public',
-      qureoOldPrice: Math.max(1, Math.round(Number(config.qureoOldPrice || 100))),
-      qureoOfferPrice: Math.max(1, Math.round(Number(config.qureoOfferPrice || 50))),
-      bundleOldPrice: Math.max(1, Math.round(Number(config.bundleOldPrice || 200))),
-      bundleOfferPrice: Math.max(1, Math.round(Number(config.bundleOfferPrice || 100))),
+      qureoOldPrice: Math.max(1, Math.round(Number(config.qureoOldPrice || 99))),
+      qureoOfferPrice: Math.max(1, Math.round(Number(config.qureoOfferPrice || 99))),
+      bundleOldPrice: Math.max(1, Math.round(Number(config.bundleOldPrice || 199))),
+      bundleOfferPrice: Math.max(1, Math.round(Number(config.bundleOfferPrice || 199))),
       offerDurationHours: Math.max(1, Number(config.offerDurationHours || 48)),
-      offerEndsAt: typeof config.offerEndsAt === 'string' ? config.offerEndsAt.slice(0, 64) : new Date(Date.now() + 48 * 3600_000).toISOString(),
+      offerEndsAt: typeof config.offerEndsAt === 'string' ? config.offerEndsAt.slice(0, 64) : new Date(Date.now() - 3600_000).toISOString(),
       whatsappNumber: safeWhatsapp,
+      paymentWalletNumber: safePaymentWallet,
+      backupWhatsappNumber: safeBackupWhatsapp,
+      backupWhatsappEnabled: safeBackupEnabled,
+      telegramChannelUrl: safeTelegramChannel,
+      telegramContactUrl: safeTelegramContact,
+      telegramGroupUrl: safeTelegramGroup,
       notificationsEnabled: config.notificationsEnabled !== false,
       notificationsIntervalDays: Math.max(1, Math.min(365, Math.round(Number(config.notificationsIntervalDays || 3)))),
+      competitionMode: Boolean(config.competitionMode),
       updatedAt: serverTimestamp(),
     };
     if (typeof config.offerText === 'string' && config.offerText.trim()) {
@@ -1417,9 +1487,13 @@ function mapPollDocToState(
       percent: totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0,
     };
   });
-  const endsAt = typeof d.endsAt === 'string' ? d.endsAt : null;
-  const expired = Boolean(endsAt && Date.parse(endsAt) <= Date.now());
+  const nowMs = Date.now();
+  const startsAt = typeof d.startsAt === 'string' && d.startsAt ? d.startsAt : null;
+  const endsAt = typeof d.endsAt === 'string' && d.endsAt ? d.endsAt : null;
+  const notStarted = Boolean(startsAt && Number.isFinite(Date.parse(startsAt)) && nowMs < Date.parse(startsAt));
+  const expired = Boolean(endsAt && Number.isFinite(Date.parse(endsAt)) && nowMs >= Date.parse(endsAt));
   const closed = d.isOpen === false || expired;
+  const upcoming = notStarted && !closed;
   const ext = options.find((o) => o.key === 'extend') || options[0];
   const eno = options.find((o) => o.key === 'enough') || options[1];
 
@@ -1427,7 +1501,9 @@ function mapPollDocToState(
     pollId: id,
     question: String(d.question || 'إيه رأيكم نمد العرض؟'),
     closed,
-    startsAt: typeof d.startsAt === 'string' ? d.startsAt : null,
+    upcoming,
+    allowMessage: Boolean(d.allowMessage),
+    startsAt,
     endsAt,
     requiresAuth: true,
     totalVotes,
@@ -1444,10 +1520,10 @@ export function subscribeActivePollCloud(
   uid: string | null,
   onUpdate: (poll: PollState) => void
 ): () => void {
-  return onSnapshot(
-    query(collection(db, 'polls'), limit(20)),
-    async (snap) => {
-      if (snap.empty) return;
+  let active = true;
+  void getDocs(query(collection(db, 'polls'), limit(20)))
+    .then(async (snap) => {
+      if (!active || snap.empty) return;
       const docs = snap.docs
         .map((d) => ({ id: d.id, data: d.data() }))
         .sort((a, b) => Date.parse(toIsoString(b.data.createdAt)) - Date.parse(toIsoString(a.data.createdAt)));
@@ -1464,23 +1540,29 @@ export function subscribeActivePollCloud(
           // ignore
         }
       }
-      onUpdate(mapPollDocToState(latest.id, latest.data, userChoice));
-    },
-    () => {
+      if (active) {
+        onUpdate(mapPollDocToState(latest.id, latest.data, userChoice));
+      }
+    })
+    .catch(() => {
       // ignore read errors
-    }
-  );
+    });
+  return () => {
+    active = false;
+  };
 }
 
 export async function votePollCloud(
   pollId: string,
   uid: string,
-  choice: string
+  choice: string,
+  message?: string
 ): Promise<PollState | null> {
   const verifiedUid = resolveVerifiedUid(uid) || getFirebaseUid();
   if (!isValidFirestoreId(pollId) || !verifiedUid || !isValidFirestoreId(verifiedUid)) return null;
   const pollRef = doc(db, 'polls', pollId);
   const voteRef = doc(db, 'polls', pollId, 'votes', verifiedUid);
+  const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 300) : '';
 
   try {
     const resultState = await runTransaction(db, async (tx) => {
@@ -1493,18 +1575,43 @@ export async function votePollCloud(
       if (data.isOpen === false) {
         throw new Error('التصويت مغلق حالياً من الإدارة.');
       }
+      const nowMs = Date.now();
+      if (typeof data.startsAt === 'string' && data.startsAt) {
+        const startMs = Date.parse(data.startsAt);
+        if (Number.isFinite(startMs) && nowMs < startMs) {
+          throw new Error('لم يبدأ وقت التصويت في هذا الاستفتاء بعد.');
+        }
+      }
+      if (typeof data.endsAt === 'string' && data.endsAt) {
+        const endMs = Date.parse(data.endsAt);
+        if (Number.isFinite(endMs) && nowMs >= endMs) {
+          throw new Error('انتهت مدة التصويت في هذا الاستفتاء.');
+        }
+      }
+      if (cleanMessage && !data.allowMessage) {
+        throw new Error('هذا الاستفتاء لا يقبل إرفاق رسالة نصية.');
+      }
+      if (cleanMessage && /https?:\/\/|www\./i.test(cleanMessage)) {
+        throw new Error('ممنوع إضافة روابط داخل الرسالة المرفقة.');
+      }
+
       const rawOptions = Array.isArray(data.options) ? (data.options as Array<Record<string, unknown>>) : [];
       const updatedOptions = rawOptions.map((o) =>
         o.key === choice ? { ...o, count: Number(o.count || 0) + 1 } : o
       );
       const nextTotal = Number(data.totalVotes || 0) + 1;
 
-      tx.set(voteRef, {
+      const voteBody: Record<string, unknown> = {
         pollId,
         userId: verifiedUid,
         choice,
         createdAt: serverTimestamp(),
-      });
+      };
+      if (cleanMessage && data.allowMessage) {
+        voteBody.message = cleanMessage;
+      }
+
+      tx.set(voteRef, voteBody);
       tx.update(pollRef, {
         options: updatedOptions,
         totalVotes: nextTotal,
@@ -1519,7 +1626,15 @@ export async function votePollCloud(
     });
     return resultState;
   } catch (err) {
-    if (err instanceof Error && (err.message.includes('مسبقًا') || err.message.includes('مغلق'))) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('مسبقًا') ||
+        err.message.includes('مغلق') ||
+        err.message.includes('يبدأ') ||
+        err.message.includes('انتهت') ||
+        err.message.includes('رسالة') ||
+        err.message.includes('روابط'))
+    ) {
       throw err;
     }
     return null;
@@ -1530,18 +1645,24 @@ export async function listAllPollsAdminCloud(): Promise<AdminPollItem[]> {
   if (!auth.currentUser) return [];
   try {
     const snap = await getDocs(query(collection(db, 'polls'), limit(50)));
+    const nowMs = Date.now();
     return snap.docs
       .map((d) => {
         const data = d.data();
         const rawOptions = Array.isArray(data.options) ? (data.options as Array<Record<string, unknown>>) : [];
         const totalVotes = rawOptions.reduce((sum, o) => sum + Math.max(0, Number(o.count || 0)), 0);
+        const startsAt = typeof data.startsAt === 'string' && data.startsAt ? data.startsAt : null;
+        const endsAt = typeof data.endsAt === 'string' && data.endsAt ? data.endsAt : null;
+        const upcoming = Boolean(startsAt && Number.isFinite(Date.parse(startsAt)) && nowMs < Date.parse(startsAt));
         return {
           id: d.id,
           slug: d.id,
           question: String(data.question || ''),
           isOpen: data.isOpen !== false,
-          startsAt: typeof data.startsAt === 'string' ? data.startsAt : null,
-          endsAt: typeof data.endsAt === 'string' ? data.endsAt : null,
+          allowMessage: Boolean(data.allowMessage),
+          upcoming,
+          startsAt,
+          endsAt,
           createdAt: toIsoString(data.createdAt),
           updatedAt: data.updatedAt ? toIsoString(data.updatedAt) : null,
           totalVotes,
@@ -1567,6 +1688,7 @@ export async function savePollToCloud(poll: {
   id: string;
   question: string;
   isOpen: boolean;
+  allowMessage?: boolean;
   startsAt?: string | null;
   endsAt?: string | null;
   options: Array<{ key: string; label: string; count?: number; votes?: number }>;
@@ -1588,6 +1710,7 @@ export async function savePollToCloud(poll: {
       options: normalizedOptions,
       totalVotes,
       isOpen: Boolean(poll.isOpen),
+      allowMessage: Boolean(poll.allowMessage),
       createdAt: snap.exists() ? snap.data().createdAt : serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -1597,6 +1720,50 @@ export async function savePollToCloud(poll: {
     await setDoc(pollRef, payload);
   } catch {
     // Non-fatal if user is not admin in Firestore
+  }
+}
+
+export async function deletePollInCloud(pollId: string): Promise<void> {
+  if (!auth.currentUser || !isValidFirestoreId(pollId)) return;
+  try {
+    const votesSnap = await getDocs(collection(db, 'polls', pollId, 'votes'));
+    const batch = writeBatch(db);
+    votesSnap.docs.slice(0, 450).forEach((v) => batch.delete(v.ref));
+    batch.delete(doc(db, 'polls', pollId));
+    await batch.commit();
+  } catch {
+    // ignore
+  }
+}
+
+export async function fetchPollVotesAdminCloud(pollId: string): Promise<AdminPollVoteItem[]> {
+  if (!auth.currentUser || !isValidFirestoreId(pollId)) return [];
+  try {
+    const [pollSnap, votesSnap] = await Promise.all([
+      getDoc(doc(db, 'polls', pollId)),
+      getDocs(query(collection(db, 'polls', pollId, 'votes'), limit(400))),
+    ]);
+    const rawOptions = pollSnap.exists() && Array.isArray(pollSnap.data().options)
+      ? (pollSnap.data().options as Array<Record<string, unknown>>)
+      : [];
+    const labelMap = new Map<string, string>(
+      rawOptions.map((o) => [String(o.key || ''), String(o.label || '')])
+    );
+    return votesSnap.docs
+      .map((d) => {
+        const v = d.data();
+        const choice = String(v.choice || '');
+        return {
+          userId: String(v.userId || d.id),
+          choice,
+          choiceLabel: labelMap.get(choice) || choice,
+          message: typeof v.message === 'string' && v.message.trim() ? v.message.trim() : null,
+          createdAt: toIsoString(v.createdAt),
+        };
+      })
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  } catch {
+    return [];
   }
 }
 
@@ -1925,9 +2092,10 @@ export interface LibraryOverrideItem {
 export function subscribeLibraryOverridesCloud(
   onUpdate: (items: LibraryOverrideItem[]) => void
 ): () => void {
-  return onSnapshot(
-    query(collection(db, 'library_overrides'), limit(500)),
-    (snap) => {
+  let active = true;
+  void getDocs(query(collection(db, 'library_overrides'), limit(500)))
+    .then((snap) => {
+      if (!active) return;
       const items: LibraryOverrideItem[] = snap.docs.map((d) => {
         const x = d.data();
         return {
@@ -1943,11 +2111,13 @@ export function subscribeLibraryOverridesCloud(
         };
       });
       onUpdate(items);
-    },
-    () => {
+    })
+    .catch(() => {
       // ignore
-    }
-  );
+    });
+  return () => {
+    active = false;
+  };
 }
 
 export async function saveLibraryOverrideCloud(item: LibraryOverrideItem): Promise<void> {
@@ -2067,7 +2237,19 @@ export async function listAllCommentsAdminCloud() {
           contactPhone: null,
           showContactPublicly: false,
           isVerified: Boolean(c.isVerified),
-          status: (c.status || 'approved') as 'approved' | 'hidden' | 'flagged',
+          status: (c.status || 'approved') as 'approved' | 'pending' | 'hidden' | 'flagged',
+          targetType: c.targetType === 'lesson' ? ('lesson' as const) : ('general' as const),
+          targetGrade: (c.targetGrade === 'bac1' || c.targetGrade === 'bac2' ? c.targetGrade : null) as
+            | 'bac1'
+            | 'bac2'
+            | null,
+          targetSection: (c.targetSection === 'js' || c.targetSection === 'py' || c.targetSection === 'fin'
+            ? c.targetSection
+            : null) as 'js' | 'py' | 'fin' | null,
+          chapterNum: typeof c.chapterNum === 'number' ? c.chapterNum : null,
+          lessonOrder: typeof c.lessonOrder === 'number' ? c.lessonOrder : null,
+          lessonTitle: typeof c.lessonTitle === 'string' ? c.lessonTitle : null,
+          questionKey: typeof c.questionKey === 'string' ? c.questionKey : null,
           likesCount: Math.max(0, Number(c.likesCount || 0)),
           reportsCount: Math.max(0, Number(c.reportsCount || 0)),
           reports: [],
@@ -2106,3 +2288,361 @@ export async function deleteCommentAdminCloud(id: string): Promise<void> {
     // Non-fatal
   }
 }
+
+// ==================== EDUCATIONAL NEWS & BREAKING ALERTS ====================
+
+const VALID_CLOUD_NEWS_COLORS: Set<NewsColor> = new Set([
+  'indigo',
+  'sky',
+  'emerald',
+  'amber',
+  'rose',
+  'purple',
+]);
+const VALID_CLOUD_NEWS_SIZES: Set<NewsSize> = new Set(['sm', 'md', 'lg']);
+
+function mapNewsDocToRecord(id: string, data: Record<string, unknown>): NewsItemRecord {
+  const colorRaw = typeof data.color === 'string' ? data.color : 'indigo';
+  const sizeRaw = typeof data.size === 'string' ? data.size : 'md';
+  return {
+    id,
+    title: String(data.title || ''),
+    content: String(data.content || ''),
+    color: VALID_CLOUD_NEWS_COLORS.has(colorRaw as NewsColor) ? (colorRaw as NewsColor) : 'indigo',
+    size: VALID_CLOUD_NEWS_SIZES.has(sizeRaw as NewsSize) ? (sizeRaw as NewsSize) : 'md',
+    isUrgent: Boolean(data.isUrgent),
+    displaySeconds: Math.max(0, Math.min(600, Math.round(Number(data.displaySeconds ?? 0)))),
+    startsAt: typeof data.startsAt === 'string' && data.startsAt ? data.startsAt : null,
+    endsAt: typeof data.endsAt === 'string' && data.endsAt ? data.endsAt : null,
+    isActive: data.isActive !== false,
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt || data.createdAt),
+  };
+}
+
+export function isNewsItemValidClient(
+  item: { isActive: boolean; startsAt?: string | null; endsAt?: string | null },
+  nowMs: number = Date.now()
+): boolean {
+  if (!item.isActive) return false;
+  if (item.startsAt) {
+    const startMs = Date.parse(item.startsAt);
+    if (Number.isFinite(startMs) && nowMs < startMs) return false;
+  }
+  if (item.endsAt) {
+    const endMs = Date.parse(item.endsAt);
+    if (Number.isFinite(endMs) && nowMs >= endMs) return false;
+  }
+  return true;
+}
+
+function sortNewsRecords(items: NewsItemRecord[]): NewsItemRecord[] {
+  return [...items].sort((a, b) => {
+    if (a.isUrgent !== b.isUrgent) return a.isUrgent ? -1 : 1;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+}
+
+export async function fetchActiveNewsCloud(): Promise<NewsItemRecord[]> {
+  const q = query(collection(db, 'news'), where('isActive', '==', true), limit(50));
+  const snap = await getDocs(q);
+  const nowMs = Date.now();
+  return sortNewsRecords(
+    snap.docs
+      .map((d) => mapNewsDocToRecord(d.id, d.data()))
+      .filter((item) => isNewsItemValidClient(item, nowMs))
+  );
+}
+
+export function subscribeActiveNewsCloud(
+  onUpdate: (items: NewsItemRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'news'), where('isActive', '==', true), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const nowMs = Date.now();
+      const valid = sortNewsRecords(
+        snap.docs
+          .map((d) => mapNewsDocToRecord(d.id, d.data()))
+          .filter((item) => isNewsItemValidClient(item, nowMs))
+      );
+      onUpdate(valid);
+    },
+    (err) => {
+      if (onError) onError(err);
+    }
+  );
+}
+
+export async function listAllNewsAdminCloud(): Promise<NewsItemRecord[]> {
+  if (!auth.currentUser) return [];
+  try {
+    const snap = await getDocs(query(collection(db, 'news'), limit(100)));
+    return snap.docs
+      .map((d) => mapNewsDocToRecord(d.id, d.data()))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  } catch {
+    return [];
+  }
+}
+
+export async function createNewsAdminCloud(payload: {
+  id?: string;
+  title: string;
+  content: string;
+  color: NewsColor;
+  size: NewsSize;
+  isUrgent: boolean;
+  displaySeconds: number;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  isActive: boolean;
+}): Promise<NewsItemRecord> {
+  if (!auth.currentUser) {
+    throw new Error('يجب تسجيل الدخول بحساب الإدارة أولاً.');
+  }
+  const id = payload.id && isValidFirestoreId(payload.id) ? payload.id : generateCloudId('news');
+  const title = payload.title.trim().slice(0, 180);
+  const content = payload.content.trim().slice(0, 2000);
+  if (title.length < 2 || content.length < 2) {
+    throw new Error('عنوان الخبر والمحتوى مطلوبان.');
+  }
+  const docBody: Record<string, unknown> = {
+    id,
+    title,
+    content,
+    color: VALID_CLOUD_NEWS_COLORS.has(payload.color) ? payload.color : 'indigo',
+    size: VALID_CLOUD_NEWS_SIZES.has(payload.size) ? payload.size : 'md',
+    isUrgent: Boolean(payload.isUrgent),
+    displaySeconds: Math.max(0, Math.min(600, Math.round(Number(payload.displaySeconds || 0)))),
+    isActive: payload.isActive !== false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (payload.startsAt && payload.startsAt.trim()) {
+    docBody.startsAt = payload.startsAt.trim().slice(0, 64);
+  }
+  if (payload.endsAt && payload.endsAt.trim()) {
+    docBody.endsAt = payload.endsAt.trim().slice(0, 64);
+  }
+  await setDoc(doc(db, 'news', id), docBody);
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    title,
+    content,
+    color: docBody.color as NewsColor,
+    size: docBody.size as NewsSize,
+    isUrgent: docBody.isUrgent as boolean,
+    displaySeconds: docBody.displaySeconds as number,
+    startsAt: typeof docBody.startsAt === 'string' ? docBody.startsAt : null,
+    endsAt: typeof docBody.endsAt === 'string' ? docBody.endsAt : null,
+    isActive: docBody.isActive as boolean,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function updateNewsAdminCloud(
+  id: string,
+  payload: Partial<{
+    title: string;
+    content: string;
+    color: NewsColor;
+    size: NewsSize;
+    isUrgent: boolean;
+    displaySeconds: number;
+    startsAt: string | null;
+    endsAt: string | null;
+    isActive: boolean;
+  }>
+): Promise<void> {
+  if (!auth.currentUser || !isValidFirestoreId(id)) return;
+  const ref = doc(db, 'news', id);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  const prev = snap.data();
+  const nextDoc: Record<string, unknown> = {
+    id,
+    title: (typeof payload.title === 'string' ? payload.title : String(prev.title || '')).trim().slice(0, 180),
+    content: (typeof payload.content === 'string' ? payload.content : String(prev.content || '')).trim().slice(0, 2000),
+    color:
+      payload.color && VALID_CLOUD_NEWS_COLORS.has(payload.color)
+        ? payload.color
+        : VALID_CLOUD_NEWS_COLORS.has(prev.color as NewsColor)
+        ? prev.color
+        : 'indigo',
+    size:
+      payload.size && VALID_CLOUD_NEWS_SIZES.has(payload.size)
+        ? payload.size
+        : VALID_CLOUD_NEWS_SIZES.has(prev.size as NewsSize)
+        ? prev.size
+        : 'md',
+    isUrgent: typeof payload.isUrgent === 'boolean' ? payload.isUrgent : Boolean(prev.isUrgent),
+    displaySeconds:
+      payload.displaySeconds !== undefined
+        ? Math.max(0, Math.min(600, Math.round(Number(payload.displaySeconds || 0))))
+        : Math.max(0, Math.min(600, Math.round(Number(prev.displaySeconds || 0)))),
+    isActive: typeof payload.isActive === 'boolean' ? payload.isActive : prev.isActive !== false,
+    createdAt: prev.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  const nextStartsAt = payload.startsAt !== undefined ? payload.startsAt : prev.startsAt;
+  const nextEndsAt = payload.endsAt !== undefined ? payload.endsAt : prev.endsAt;
+  if (typeof nextStartsAt === 'string' && nextStartsAt.trim()) {
+    nextDoc.startsAt = nextStartsAt.trim().slice(0, 64);
+  }
+  if (typeof nextEndsAt === 'string' && nextEndsAt.trim()) {
+    nextDoc.endsAt = nextEndsAt.trim().slice(0, 64);
+  }
+  await setDoc(ref, nextDoc);
+}
+
+export async function deleteNewsAdminCloud(id: string): Promise<void> {
+  if (!auth.currentUser || !isValidFirestoreId(id)) return;
+  try {
+    await deleteDoc(doc(db, 'news', id));
+  } catch {
+    // Non-fatal
+  }
+}
+
+// ==================== BOOKS & PDF LIBRARY ====================
+
+function mapBookDoc(id: string, raw: Record<string, unknown>): BookItem {
+  const gradeRaw = String(raw.grade || 'all');
+  const grade: BookItem['grade'] = gradeRaw === 'bac1' || gradeRaw === 'bac2' ? gradeRaw : 'all';
+  const subjectRaw = String(raw.subject || 'general');
+  const subject: BookItem['subject'] =
+    subjectRaw === 'js' || subjectRaw === 'py' || subjectRaw === 'fin' ? subjectRaw : 'general';
+  return {
+    id,
+    title: String(raw.title || ''),
+    description: String(raw.description || ''),
+    grade,
+    subject,
+    category: typeof raw.category === 'string' ? raw.category : '',
+    coverUrl: typeof raw.coverUrl === 'string' ? raw.coverUrl : '',
+    pdfUrl: typeof raw.pdfUrl === 'string' ? raw.pdfUrl : '',
+    fileSize: typeof raw.fileSize === 'string' ? raw.fileSize : '',
+    downloadsCount: Math.max(0, Number(raw.downloadsCount || 0)),
+    isPublished: raw.isPublished !== false,
+    sortOrder: Math.max(0, Number(raw.sortOrder ?? 10)),
+    createdAt: toIsoString(raw.createdAt),
+  };
+}
+
+export async function listAllBooksAdminCloud(): Promise<BookItem[]> {
+  if (!auth.currentUser) return [];
+  try {
+    const snap = await getDocs(query(collection(db, 'books'), limit(100)));
+    return snap.docs
+      .map((d) => mapBookDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.sortOrder - b.sortOrder || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/quota|resource_exhausted|429/i.test(msg)) {
+      throw new Error('تم بلوغ الحد اليومي لقراءة Firestore مؤقتاً. يرجى المحاولة بعد تجديد الحصة اليومية.');
+    }
+    handleFirestoreError(err, OperationType.LIST, 'books');
+  }
+}
+
+export async function createBookAdminCloud(payload: {
+  id?: string;
+  title: string;
+  description: string;
+  grade: BookItem['grade'];
+  subject: BookItem['subject'];
+  category?: string;
+  coverUrl?: string;
+  pdfUrl: string;
+  fileSize?: string;
+  isPublished: boolean;
+  sortOrder?: number;
+}): Promise<BookItem> {
+  if (!auth.currentUser) throw new Error('يلزم تسجيل الدخول بحساب الإدارة أولاً.');
+  const id = payload.id && isValidFirestoreId(payload.id) ? payload.id : generateCloudId('book');
+  const docBody: Record<string, unknown> = {
+    id,
+    title: payload.title.trim().slice(0, 180),
+    description: payload.description.trim().slice(0, 1200),
+    grade: payload.grade,
+    subject: payload.subject,
+    category: (payload.category || '').trim().slice(0, 60),
+    coverUrl: (payload.coverUrl || '').trim().slice(0, 220000),
+    pdfUrl: payload.pdfUrl.trim().slice(0, 760000),
+    fileSize: (payload.fileSize || '').trim().slice(0, 32),
+    downloadsCount: 0,
+    isPublished: Boolean(payload.isPublished),
+    sortOrder: Math.max(0, Math.min(9999, Math.round(Number(payload.sortOrder ?? 10)))),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await setDoc(doc(db, 'books', id), docBody);
+  return mapBookDoc(id, { ...docBody, createdAt: new Date().toISOString() });
+}
+
+export async function updateBookAdminCloud(
+  id: string,
+  payload: Partial<{
+    title: string;
+    description: string;
+    grade: BookItem['grade'];
+    subject: BookItem['subject'];
+    category: string;
+    coverUrl: string;
+    pdfUrl: string;
+    fileSize: string;
+    isPublished: boolean;
+    sortOrder: number;
+  }>
+): Promise<void> {
+  if (!auth.currentUser || !isValidFirestoreId(id)) return;
+  const ref = doc(db, 'books', id);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  const prev = snap.data() as Record<string, unknown>;
+  const nextDoc: Record<string, unknown> = {
+    id,
+    title: (payload.title !== undefined ? payload.title : String(prev.title || '')).trim().slice(0, 180),
+    description: (payload.description !== undefined ? payload.description : String(prev.description || ''))
+      .trim()
+      .slice(0, 1200),
+    grade: payload.grade || (prev.grade as BookItem['grade']) || 'all',
+    subject: payload.subject || (prev.subject as BookItem['subject']) || 'general',
+    category: (payload.category !== undefined ? payload.category : String(prev.category || '')).trim().slice(0, 60),
+    coverUrl: (payload.coverUrl !== undefined ? payload.coverUrl : String(prev.coverUrl || ''))
+      .trim()
+      .slice(0, 220000),
+    pdfUrl: (
+      payload.pdfUrl && !payload.pdfUrl.startsWith('/api/books/')
+        ? payload.pdfUrl
+        : String(prev.pdfUrl || '')
+    )
+      .trim()
+      .slice(0, 760000),
+    fileSize: (payload.fileSize !== undefined ? payload.fileSize : String(prev.fileSize || '')).trim().slice(0, 32),
+    downloadsCount: Math.max(0, Number(prev.downloadsCount || 0)),
+    isPublished: typeof payload.isPublished === 'boolean' ? payload.isPublished : prev.isPublished !== false,
+    sortOrder:
+      payload.sortOrder !== undefined
+        ? Math.max(0, Math.min(9999, Math.round(Number(payload.sortOrder || 0))))
+        : Math.max(0, Math.min(9999, Math.round(Number(prev.sortOrder ?? 10)))),
+    createdAt: prev.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await setDoc(ref, nextDoc);
+}
+
+export async function deleteBookAdminCloud(id: string): Promise<void> {
+  if (!auth.currentUser || !isValidFirestoreId(id)) return;
+  try {
+    await deleteDoc(doc(db, 'books', id));
+  } catch {
+    // Non-fatal
+  }
+}
+

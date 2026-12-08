@@ -24,7 +24,7 @@ interface PromoTopBannerProps {
   onOpenReviews?: () => void;
   onScrollToLibrary?: () => void;
   onScrollToHelp?: () => void;
-  activeView?: 'library' | 'toolDetails' | 'reviews' | 'admin';
+  activeView?: 'library' | 'toolDetails' | 'reviews' | 'books' | 'admin';
   forceAdUnit?: AdUnitConfig;
   forceMobile?: boolean;
 }

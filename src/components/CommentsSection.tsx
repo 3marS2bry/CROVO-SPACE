@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   BadgeCheck,
+  BookOpen,
   Edit3,
   ExternalLink,
   Flag,
@@ -35,8 +36,20 @@ import {
   updateCloudComment,
 } from '../utils/cloudStore';
 
+export interface CommentLessonContextProp {
+  grade: 'bac1' | 'bac2';
+  section: 'js' | 'py' | 'fin';
+  chapterNum: number;
+  chapterTitle?: string;
+  lessonOrder?: number;
+  lessonTitle?: string;
+  questionKey?: string;
+}
+
 interface CommentsSectionProps {
   fullPageMode?: boolean;
+  compactLessonMode?: boolean;
+  lessonContext?: CommentLessonContextProp;
   onOpenAllReviews?: () => void;
   onBackToLibrary?: () => void;
 }
@@ -111,6 +124,8 @@ async function compressImageToDataUrl(
 
 export const CommentsSection: React.FC<CommentsSectionProps> = ({
   fullPageMode = false,
+  compactLessonMode = false,
+  lessonContext,
   onOpenAllReviews,
   onBackToLibrary,
 }) => {
@@ -125,11 +140,13 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   const [loading, setLoading] = useState(() => getCachedComments() === null);
   const [error, setError] = useState<string | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(fullPageMode);
-  const [reviewFilter, setReviewFilter] = useState<'all' | 'verified' | 'withImage'>('all');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'verified' | 'withImage' | 'lessonOnly'>('all');
 
   // Create form state
   const [authorName, setAuthorName] = useState('');
-  const [grade, setGrade] = useState('تانية بكالوريا');
+  const [grade, setGrade] = useState(() =>
+    lessonContext?.grade === 'bac1' ? 'أولى بكالوريا' : 'تانية بكالوريا'
+  );
   const [rating, setRating] = useState(5);
   const [content, setContent] = useState('');
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
@@ -265,10 +282,23 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         byId.set(c.id, c);
       }
     }
-    return Array.from(byId.values()).sort(
-      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
-    );
-  }, [cloudComments, apiComments]);
+    const allSorted = Array.from(byId.values()).sort((a, b) => {
+      const likesDiff = (b.likesCount || 0) - (a.likesCount || 0);
+      if (likesDiff !== 0) return likesDiff;
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    });
+
+    if (!lessonContext) return allSorted;
+
+    return allSorted.filter((c) => {
+      if (c.targetType !== 'lesson') return false;
+      if (c.chapterNum !== lessonContext.chapterNum) return false;
+      if (c.targetSection && c.targetSection !== lessonContext.section) return false;
+      const isSharedJavaLevel = lessonContext.section === 'js' && lessonContext.chapterNum <= 42;
+      if (!isSharedJavaLevel && c.targetGrade && c.targetGrade !== lessonContext.grade) return false;
+      return true;
+    });
+  }, [cloudComments, apiComments, lessonContext]);
 
   const statsSummary = useMemo(() => {
     const total = comments.length;
@@ -288,9 +318,11 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       list = comments.filter((c) =>
         Boolean(c.attachmentBeforeUrl || c.attachmentAfterUrl || c.attachmentUrl)
       );
+    } else if (reviewFilter === 'lessonOnly') {
+      list = comments.filter((c) => c.targetType === 'lesson');
     }
-    return fullPageMode ? list : list.slice(0, 6);
-  }, [comments, reviewFilter, fullPageMode]);
+    return fullPageMode ? list : list.slice(0, compactLessonMode ? 12 : 6);
+  }, [comments, reviewFilter, fullPageMode, compactLessonMode]);
 
   const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -338,6 +370,20 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       const fbUid = getFirebaseUid();
       let savedComment: CommentItem | null = null;
 
+      const targetPayload = lessonContext
+        ? {
+            targetType: 'lesson' as const,
+            targetGrade: lessonContext.grade,
+            targetSection: lessonContext.section,
+            chapterNum: lessonContext.chapterNum,
+            ...(lessonContext.lessonOrder ? { lessonOrder: lessonContext.lessonOrder } : {}),
+            ...(lessonContext.lessonTitle || lessonContext.chapterTitle
+              ? { lessonTitle: lessonContext.lessonTitle || lessonContext.chapterTitle }
+              : {}),
+            ...(lessonContext.questionKey ? { questionKey: lessonContext.questionKey } : {}),
+          }
+        : { targetType: 'general' as const };
+
       let wasModerationPending = false;
       try {
         const res = await api.createComment({
@@ -350,6 +396,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
           avatarDataUrl,
           attachmentBeforeDataUrl,
           attachmentAfterDataUrl,
+          ...targetPayload,
         });
         wasModerationPending = Boolean(res.moderationPending);
         if (!wasModerationPending) {
@@ -372,6 +419,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
           avatarDataUrl,
           attachmentBeforeDataUrl,
           attachmentAfterDataUrl,
+          ...targetPayload,
         });
         setCloudComments((prev) => [savedComment!, ...prev]);
       }
@@ -549,11 +597,21 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
 
   return (
     <section
-      id="student-comments"
-      data-testid={fullPageMode ? 'reviews-full-page' : 'comments-section'}
-      className="max-w-5xl mx-auto px-3 sm:px-6 my-6 sm:my-10"
+      id={compactLessonMode ? undefined : 'student-comments'}
+      data-testid={
+        compactLessonMode
+          ? 'lesson-comments-section'
+          : fullPageMode
+          ? 'reviews-full-page'
+          : 'comments-section'
+      }
+      className={compactLessonMode ? 'w-full' : 'max-w-5xl mx-auto px-3 sm:px-6 my-6 sm:my-10'}
     >
-      <div className="clay-card ambient-gold p-4 sm:p-7 text-right border border-white/80">
+      <div
+        className={`clay-card ambient-gold text-right border border-white/80 ${
+          compactLessonMode ? 'p-3.5 sm:p-5' : 'p-4 sm:p-7'
+        }`}
+      >
         {fullPageMode && onBackToLibrary && (
           <div className="mb-4">
             <button
@@ -571,21 +629,35 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-200/60">
           <div>
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-xl clay-inset text-amber-700 text-[11px] font-bold mb-1 font-decorative">
-              <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-              <span>آراء عملائنا وتجاربهم الحقيقية</span>
+              {lessonContext ? (
+                <BookOpen className="w-3 h-3 text-indigo-600" />
+              ) : (
+                <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+              )}
+              <span>
+                {lessonContext
+                  ? `تعليقات الطلاب على ${lessonContext.section === 'js' ? 'المستوى' : 'الفصل'} ${lessonContext.chapterNum}`
+                  : 'آراء عملائنا وتجاربهم الحقيقية'}
+              </span>
             </div>
-            <h2 className="text-lg sm:text-2xl font-black font-decorative text-slate-900">
-              {fullPageMode
+            <h2 className={`${compactLessonMode ? 'text-sm sm:text-lg' : 'text-lg sm:text-2xl'} font-black font-decorative text-slate-900`}>
+              {lessonContext
+                ? `مناقشات وتقييمات ${lessonContext.section === 'js' ? 'المستوى' : 'الفصل'} ${lessonContext.chapterNum}${
+                    lessonContext.chapterTitle ? ` — ${lessonContext.chapterTitle}` : ''
+                  }`
+                : fullPageMode
                 ? 'آراء عملائنا — كل التقييمات على CROVO SPACE'
                 : 'آراء عملائنا على CROVO SPACE'}
             </h2>
             <p className="text-xs text-slate-600 font-ios mt-0.5">
-              كل رأي وتجربة قبل وبعد الحل بتظهر لجميع زوار الموقع وتبقى مرجعاً حقيقياً للجميع.
+              {lessonContext
+                ? 'اسأل أو شارك ملاحظتك حول حلول هذا المستوى ليستفيد باقي الطلاب، وادعم التعليقات المفيدة بالإعجاب.'
+                : 'كل رأي وتجربة قبل وبعد الحل بتظهر لجميع زوار الموقع وتبقى مرجعاً حقيقياً للجميع.'}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {!fullPageMode && onOpenAllReviews && (
+            {!fullPageMode && !compactLessonMode && onOpenAllReviews && (
               <button
                 type="button"
                 data-testid="open-all-reviews-btn"
@@ -599,11 +671,18 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
 
             <button
               type="button"
+              data-testid={compactLessonMode ? 'toggle-lesson-comment-form-btn' : 'toggle-comment-form-btn'}
               onClick={() => setIsFormOpen((p) => !p)}
-              className="clay-apple-blue px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 text-white font-ios shadow-md"
+              className="clay-apple-blue px-4 py-2 rounded-2xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 text-white font-ios shadow-md cursor-pointer"
             >
               <MessageSquarePlus className="w-4 h-4" />
-              <span>{isFormOpen ? 'إخفاء نموذج التعليق' : 'أضف تعليقك وتجربتك'}</span>
+              <span>
+                {isFormOpen
+                  ? 'إخفاء نموذج التعليق'
+                  : lessonContext
+                  ? 'أضف تعليقاً على هذا المستوى'
+                  : 'أضف تعليقك وتجربتك'}
+              </span>
             </button>
           </div>
         </div>
@@ -612,38 +691,44 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-4 text-xs font-ios">
           <div className="flex flex-wrap items-center gap-2">
             <span className="px-2.5 py-1 rounded-xl clay-inset font-bold text-slate-700">
-              إجمالي الآراء: <span className="font-mono text-indigo-600">{statsSummary.total}</span>
+              {lessonContext ? 'تعليقات المستوى:' : 'إجمالي الآراء:'}{' '}
+              <span className="font-mono text-indigo-600">{statsSummary.total}</span>
             </span>
             <span className="px-2.5 py-1 rounded-xl clay-inset font-bold text-slate-700">
               متوسط التقييم: <span className="font-mono text-amber-500">{statsSummary.avg} ★</span>
             </span>
-            <span className="px-2.5 py-1 rounded-xl clay-inset font-bold text-emerald-700">
-              عملاء موثّقون: <span className="font-mono">{statsSummary.verified}</span>
-            </span>
+            {!compactLessonMode && (
+              <span className="px-2.5 py-1 rounded-xl clay-inset font-bold text-emerald-700">
+                عملاء موثّقون: <span className="font-mono">{statsSummary.verified}</span>
+              </span>
+            )}
           </div>
 
-          <div className="clay-pill-track flex flex-wrap items-center gap-1 p-1">
-            {(
-              [
-                ['all', 'الكل'],
-                ['verified', 'موثّقون فقط'],
-                ['withImage', 'بتجارب مصوّرة'],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setReviewFilter(key)}
-                className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${
-                  reviewFilter === key
-                    ? 'clay-pill-active'
-                    : 'text-slate-600 hover:text-indigo-600'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          {!compactLessonMode && (
+            <div className="clay-pill-track flex flex-wrap items-center gap-1 p-1">
+              {(
+                [
+                  ['all', 'الكل'],
+                  ['verified', 'موثّقون فقط'],
+                  ['withImage', 'بتجارب مصوّرة'],
+                  ['lessonOnly', 'تعليقات الدروس'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setReviewFilter(key)}
+                  className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all cursor-pointer ${
+                    reviewFilter === key
+                      ? 'clay-pill-active'
+                      : 'text-slate-600 hover:text-indigo-600'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {reportNotice && (
@@ -710,6 +795,10 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                           <img
                             src={cmt.avatarUrl}
                             alt={`صورة ${cmt.authorName}`}
+                            width={36}
+                            height={36}
+                            loading="lazy"
+                            decoding="async"
                             className="w-9 h-9 rounded-full object-cover shrink-0 shadow-sm border border-white"
                           />
                         ) : (
@@ -742,6 +831,24 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                         ))}
                       </div>
                     </div>
+
+                    {cmt.targetType === 'lesson' && cmt.chapterNum && (
+                      <div
+                        data-testid={`comment-lesson-badge-${cmt.id}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-indigo-50 border border-indigo-200/80 text-[10px] font-bold text-indigo-700 font-ios w-fit"
+                      >
+                        <BookOpen className="w-3 h-3 shrink-0" />
+                        <span>
+                          {cmt.targetSection === 'py'
+                            ? 'بايثون'
+                            : cmt.targetSection === 'fin'
+                            ? 'الثقافة المالية'
+                            : 'جافا'}{' '}
+                          · {cmt.targetSection === 'js' ? 'المستوى' : 'الفصل'} {cmt.chapterNum}
+                          {cmt.lessonTitle ? ` — ${cmt.lessonTitle}` : ''}
+                        </span>
+                      </div>
+                    )}
 
                     {/* Comment Text with Controlled Height & Strict Overflow Prevention */}
                     {editingId === cmt.id ? (
@@ -821,6 +928,8 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                           <img
                             src={beforeImg}
                             alt={`قبل الحل - ${cmt.authorName}`}
+                            loading="lazy"
+                            decoding="async"
                             className="h-28 sm:h-32 w-full object-cover transition-transform duration-200 group-hover:scale-105"
                           />
                           <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-md bg-slate-900/75 text-amber-300 text-[10px] font-bold font-ios">
@@ -836,6 +945,8 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                           <img
                             src={afterImg}
                             alt={`بعد الحل - ${cmt.authorName}`}
+                            loading="lazy"
+                            decoding="async"
                             className="h-28 sm:h-32 w-full object-cover transition-transform duration-200 group-hover:scale-105"
                           />
                           <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-md bg-emerald-700/85 text-white text-[10px] font-bold font-ios">
@@ -858,6 +969,8 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                           <img
                             src={(beforeImg || afterImg)!}
                             alt={`تجربة ${cmt.authorName}`}
+                            loading="lazy"
+                            decoding="async"
                             className="h-32 sm:h-36 w-full object-cover transition-transform duration-200 group-hover:scale-105"
                           />
                           <span

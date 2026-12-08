@@ -1,9 +1,11 @@
-export type AdminSnapshotKey = 'overview' | 'users' | 'analytics';
+export type AdminSnapshotKey = 'overview' | 'users' | 'analytics' | 'books' | 'news';
 
 const STORAGE_KEYS: Record<AdminSnapshotKey, string> = {
   overview: 'crovo_admin_snapshot_overview_v1',
   users: 'crovo_admin_snapshot_users_v1',
   analytics: 'crovo_admin_snapshot_analytics_v1',
+  books: 'crovo_admin_snapshot_books_v1',
+  news: 'crovo_admin_snapshot_news_v1',
 };
 
 interface StoredEnvelope<T> {

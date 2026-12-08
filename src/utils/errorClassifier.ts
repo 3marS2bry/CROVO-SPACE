@@ -101,7 +101,7 @@ export function classifyApiError(errOrStatus: unknown, optionalMessage?: string)
       status || 429,
       false,
       true,
-      'خدمة الحفظ التلقائي مزدحمة حالياً (تم تجاوز الحصة اليومية لـ Firestore)، لكن بياناتك محفوظة مؤقتاً ويمكنك المتابعة إلى واتساب مباشرة.',
+      'خدمة الحفظ مزدحمة مؤقتاً الآن. يمكنك المحاولة مرة أخرى بعد قليل أو إكمال الطلب مباشرة عند الاشتراك.',
       technicalDetail
     );
   }
@@ -128,7 +128,7 @@ export function classifyApiError(errOrStatus: unknown, optionalMessage?: string)
       status || 408,
       true,
       false,
-      'استغرق الخادم وقتاً أطول من المعتاد. تحقّق من الاتصال أو أكمل مباشرة عبر واتساب.',
+      'استغرق الاتصال بالخادم وقتاً أطول من المعتاد. تحقّق من الاتصال وحاول مرة أخرى.',
       technicalDetail
     );
   }
@@ -143,7 +143,7 @@ export function classifyApiError(errOrStatus: unknown, optionalMessage?: string)
       0,
       true,
       false,
-      'تعذر الاتصال بالخادم حالياً. تأكد من الإنترنت أو أكمل عبر واتساب مباشرة.',
+      'تعذر الاتصال بالخادم حالياً. تأكد من اتصالك بالإنترنت وحاول مجدداً.',
       technicalDetail
     );
   }
@@ -198,7 +198,7 @@ export function classifyApiError(errOrStatus: unknown, optionalMessage?: string)
       status,
       true,
       false,
-      message || 'حدث خطأ مؤقت في الخادم. يمكنك إكمال الطلب عبر واتساب أو المحاولة لاحقاً.',
+      message || 'حدث خطأ مؤقت في الخادم. يرجى المحاولة مرة أخرى بعد لحظات.',
       technicalDetail
     );
   }

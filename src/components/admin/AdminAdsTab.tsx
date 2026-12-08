@@ -203,6 +203,7 @@ function hydrateEditorFromAd(ad: AdUnitConfig): AdUnitConfig {
     design: JSON.parse(JSON.stringify(ad.draft.design)),
     motion: JSON.parse(JSON.stringify(ad.draft.motion)),
     behavior: JSON.parse(JSON.stringify(ad.draft.behavior)),
+    sponsor: ad.draft.sponsor ? JSON.parse(JSON.stringify(ad.draft.sponsor)) : ad.sponsor,
   };
 }
 
@@ -250,14 +251,21 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
     let paused = 0;
     let draft = 0;
     let scheduled = 0;
+    let expired = 0;
+    let impressions = 0;
+    let clicks = 0;
     for (const ad of adsList) {
       const eff = resolveAdEffectiveStatus(ad, nowMs).status;
       if (eff === 'active') active++;
       else if (eff === 'paused') paused++;
       else if (eff === 'draft') draft++;
       else if (eff === 'scheduled') scheduled++;
+      else if (eff === 'expired') expired++;
+      impressions += Math.max(0, Number(ad.stats?.impressions || 0));
+      clicks += Math.max(0, Number(ad.stats?.clicks || 0));
     }
-    return { active, paused, draft, scheduled, total: adsList.length };
+    const ctr = impressions > 0 ? ((clicks / impressions) * 100).toFixed(1) : '0.0';
+    return { active, paused, draft, scheduled, expired, impressions, clicks, ctr, total: adsList.length };
   }, [adsList, nowMs]);
 
   const filteredAds = useMemo(() => {
@@ -1045,6 +1053,90 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
                         <option value="auto">اتجاه: Auto</option>
                       </select>
                     </div>
+                  </div>
+                </div>
+
+                {/* Commercial Sponsor Deal Details (Record-keeping only, no fake checkout) */}
+                <div className="p-3 rounded-2xl clay-inset space-y-2.5" data-testid="ad-sponsor-section">
+                  <div className="font-black text-slate-800">بيانات الراعي التجاري والاتفاق:</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="block font-bold mb-1">اسم المعلن:</label>
+                      <input
+                        type="text"
+                        data-testid="ad-sponsor-advertiser"
+                        value={editingAd.sponsor?.advertiserName || ''}
+                        onChange={(e) =>
+                          setEditingAd({
+                            ...editingAd,
+                            sponsor: {
+                              ...(editingAd.sponsor || { advertiserName: '', businessName: '', currency: 'EGP', dealNotes: '' }),
+                              advertiserName: e.target.value,
+                            },
+                          })
+                        }
+                        placeholder="مثال: أ. محمد أو شركة..."
+                        className="w-full px-3 py-2 rounded-xl clay-card border-none outline-none font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold mb-1">اسم النشاط التجاري:</label>
+                      <input
+                        type="text"
+                        data-testid="ad-sponsor-business"
+                        value={editingAd.sponsor?.businessName || ''}
+                        onChange={(e) =>
+                          setEditingAd({
+                            ...editingAd,
+                            sponsor: {
+                              ...(editingAd.sponsor || { advertiserName: '', businessName: '', currency: 'EGP', dealNotes: '' }),
+                              businessName: e.target.value,
+                            },
+                          })
+                        }
+                        placeholder="مثال: أكاديمية التميز"
+                        className="w-full px-3 py-2 rounded-xl clay-card border-none outline-none font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold mb-1">سعر الإعلان (جنيه):</label>
+                      <input
+                        type="number"
+                        min={0}
+                        data-testid="ad-sponsor-price"
+                        value={editingAd.sponsor?.priceAmount ?? ''}
+                        onChange={(e) =>
+                          setEditingAd({
+                            ...editingAd,
+                            sponsor: {
+                              ...(editingAd.sponsor || { advertiserName: '', businessName: '', currency: 'EGP', dealNotes: '' }),
+                              priceAmount: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)),
+                            },
+                          })
+                        }
+                        placeholder="500"
+                        className="w-full px-3 py-2 rounded-xl clay-card border-none outline-none font-mono font-bold"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-bold mb-1">ملاحظات الاتفاق / مدة الحملة:</label>
+                    <input
+                      type="text"
+                      data-testid="ad-sponsor-notes"
+                      value={editingAd.sponsor?.dealNotes || ''}
+                      onChange={(e) =>
+                        setEditingAd({
+                          ...editingAd,
+                          sponsor: {
+                            ...(editingAd.sponsor || { advertiserName: '', businessName: '', currency: 'EGP', dealNotes: '' }),
+                            dealNotes: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="مثال: حملة أسبوعين أعلى الصفحة الرئيسية"
+                      className="w-full px-3 py-2 rounded-xl clay-card border-none outline-none"
+                    />
                   </div>
                 </div>
 
@@ -2369,7 +2461,7 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
         </div>
 
         {/* KPI Summary Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
           <div className="p-2.5 rounded-2xl clay-inset text-center">
             <div className="text-[10px] text-slate-500 font-bold">إجمالي الوحدات</div>
             <div className="text-lg font-black font-mono text-slate-900">{statsSummary.total}</div>
@@ -2386,9 +2478,21 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
             <div className="text-[10px] text-amber-700 font-bold">مسودات</div>
             <div className="text-lg font-black font-mono text-amber-700">{statsSummary.draft}</div>
           </div>
-          <div className="p-2.5 rounded-2xl clay-inset text-center col-span-2 sm:col-span-1">
+          <div className="p-2.5 rounded-2xl clay-inset text-center">
             <div className="text-[10px] text-sky-700 font-bold">مجدولة</div>
             <div className="text-lg font-black font-mono text-sky-700">{statsSummary.scheduled}</div>
+          </div>
+          <div className="p-2.5 rounded-2xl clay-inset text-center">
+            <div className="text-[10px] text-slate-600 font-bold">منتهية</div>
+            <div className="text-lg font-black font-mono text-slate-700">{statsSummary.expired}</div>
+          </div>
+          <div className="p-2.5 rounded-2xl clay-inset text-center">
+            <div className="text-[10px] text-indigo-700 font-bold">المشاهدات</div>
+            <div className="text-lg font-black font-mono text-indigo-700">{statsSummary.impressions}</div>
+          </div>
+          <div className="p-2.5 rounded-2xl clay-inset text-center">
+            <div className="text-[10px] text-purple-700 font-bold">النقرات ({statsSummary.ctr}%)</div>
+            <div className="text-lg font-black font-mono text-purple-700">{statsSummary.clicks}</div>
           </div>
         </div>
 
@@ -2428,7 +2532,8 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
             <option value="paused">متوقفة مؤقتاً</option>
             <option value="draft">مسودة</option>
             <option value="scheduled">مجدولة</option>
-            <option value="archived">مؤرشفة / منتهية</option>
+            <option value="expired">منتهية</option>
+            <option value="archived">مؤرشفة</option>
           </select>
         </div>
       </div>
@@ -2443,6 +2548,9 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
           filteredAds.map((ad) => {
             const eff = resolveAdEffectiveStatus(ad, nowMs);
             const isToggledOn = ad.behavior.enabled && ad.status !== 'paused';
+            const adImpressions = Math.max(0, Number(ad.stats?.impressions || 0));
+            const adClicks = Math.max(0, Number(ad.stats?.clicks || 0));
+            const adCtr = adImpressions > 0 ? ((adClicks / adImpressions) * 100).toFixed(1) : '0.0';
             return (
               <div
                 key={ad.id}
@@ -2491,6 +2599,15 @@ export const AdminAdsTab: React.FC<AdminAdsTabProps> = ({
                       <span dir="ltr">
                         · الجدول: {ad.behavior.startAt ? ad.behavior.startAt.slice(0, 10) : 'الآن'} ←{' '}
                         {ad.behavior.endAt ? ad.behavior.endAt.slice(0, 10) : 'مفتوح'}
+                      </span>
+                    )}
+                    <span className="font-mono font-bold text-indigo-700">
+                      · المشاهدات: {adImpressions} · النقرات: {adClicks} · CTR: {adCtr}%
+                    </span>
+                    {(ad.sponsor?.advertiserName || ad.sponsor?.businessName || typeof ad.sponsor?.priceAmount === 'number') && (
+                      <span className="font-bold text-emerald-700">
+                        · الراعي: {ad.sponsor.businessName || ad.sponsor.advertiserName || 'معلن'}
+                        {typeof ad.sponsor.priceAmount === 'number' ? ` (${ad.sponsor.priceAmount} ${ad.sponsor.currency || 'EGP'})` : ''}
                       </span>
                     )}
                   </div>

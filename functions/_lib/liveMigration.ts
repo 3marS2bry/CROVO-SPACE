@@ -9,6 +9,31 @@ import {
   setDoc,
 } from './firestoreRest.ts';
 import { buildDefaultSiteConfig, DEFAULT_TOOL_SERVICES, DEFAULT_TOOL_VIDEOS } from './defaults.ts';
+import type { D1Database, R2Bucket } from './types.ts';
+import {
+  createCommentD1,
+  createOrderD1,
+  createQuestionReportD1,
+  getAllTableCountsD1,
+  getQuestionStatsAggregatedD1,
+  getSiteConfigRawD1,
+  getToolLikesStateD1,
+  insertAuditLogD1,
+  insertNotificationLogD1,
+  listAllCommentsAdminD1,
+  listAllUsersD1,
+  listAnalyticsDailyD1,
+  listEnabledPushSubscriptionsD1,
+  listOrdersD1,
+  listPollsD1,
+  listQuestionReportsD1,
+  mergeAnalyticsDailyDeltaD1,
+  saveSiteConfigRawD1,
+  upsertPollD1,
+  upsertPushSubscriptionD1,
+  upsertUserAndAllocateSerialD1,
+} from './d1Repo.ts';
+import { uploadBase64DataUrlToR2 } from './r2Media.ts';
 
 export interface LiveMigrationPreviewCounts {
   users: number;
@@ -332,7 +357,7 @@ function asArray(val: unknown): Array<Record<string, unknown>> {
     : [];
 }
 
-function normalizeAnyInput(raw: Record<string, unknown>): NormalizedBundle {
+export function normalizeAnyInput(raw: Record<string, unknown>): NormalizedBundle {
   const backupObj = (raw.backup && typeof raw.backup === 'object' ? raw.backup : raw) as Record<string, unknown>;
   const snapObj = (
     backupObj.snapshot && typeof backupObj.snapshot === 'object' ? backupObj.snapshot : backupObj
@@ -1285,6 +1310,556 @@ export async function runLiveFirestoreMerge(params: {
       skippedExisting,
       errors: createCounter.errors + mergeCounter.errors,
       errorSamples: [...createCounter.errorSamples, ...mergeCounter.errorSamples].slice(0, 8),
+    },
+    ...(params.includeExportedSnapshot ? { exportedSnapshot: rawPayload } : {}),
+  };
+}
+
+export async function runLiveD1Merge(params: {
+  db: D1Database;
+  bucket?: R2Bucket;
+  mode: 'pull_remote' | 'import_snapshot';
+  sourceLabel: string;
+  rawPayload: Record<string, unknown>;
+  dryRun: boolean;
+  actor?: string;
+  includeExportedSnapshot?: boolean;
+}): Promise<LiveMigrationResult & { currentD1Counts: LiveMigrationResult['currentFirestoreCounts'] }> {
+  const { db, bucket, mode, sourceLabel, rawPayload, dryRun } = params;
+  const bundle = normalizeAnyInput(rawPayload);
+
+  const [
+    tableCounts,
+    existingUsers,
+    existingOrders,
+    existingComments,
+    qStatsAgg,
+    existingPolls,
+    existingDaily,
+    toolLikesState,
+    existingPush,
+    existingReports,
+  ] = await Promise.all([
+    getAllTableCountsD1(db),
+    listAllUsersD1(db, 2500),
+    listOrdersD1(db, { limit: 2000 }),
+    listAllCommentsAdminD1(db, { limit: 1500 }),
+    getQuestionStatsAggregatedD1(db),
+    listPollsD1(db),
+    listAnalyticsDailyD1(db),
+    getToolLikesStateD1(db, null),
+    listEnabledPushSubscriptionsD1(db),
+    listQuestionReportsD1(db, 1000),
+  ]);
+
+  const currentPollVotes = existingPolls.reduce((s, p) => s + Math.max(0, p.totalVotes || 0), 0);
+
+  const remoteCounts: LiveMigrationPreviewCounts = {
+    users: bundle.users.length,
+    orders: bundle.orders.length,
+    comments: bundle.comments.length,
+    questionStats: bundle.questionStats.length,
+    questionReports: bundle.questionReports.length,
+    polls: bundle.polls.length,
+    toolLikes: bundle.toolLikesCount,
+    totalQuestionCopies: bundle.questionStats.reduce((s, q) => s + q.copyCount, 0),
+    totalVisits: bundle.reportedTotalVisits,
+    uniqueVisitors: bundle.reportedUniqueVisitors,
+    dailyAnalyticsDays: bundle.dailyAnalytics.length,
+    analyticsEvents: bundle.analyticsEvents.length,
+    pushSubscriptions: bundle.pushSubscriptions.length,
+    notificationLogs: bundle.notificationLogs.length,
+    toolRuns: bundle.toolRuns.length,
+  };
+
+  const currentCounts = {
+    users: tableCounts.users ?? existingUsers.length,
+    orders: tableCounts.orders ?? existingOrders.length,
+    comments: tableCounts.comments ?? existingComments.length,
+    questionStats: tableCounts.question_stats ?? Object.keys(qStatsAgg.copyCounts).length,
+    toolLikes: toolLikesState.count,
+    totalQuestionCopies: qStatsAgg.totalCopies,
+    pollVotes: currentPollVotes,
+    dailyAnalyticsDays: tableCounts.analytics_daily ?? existingDaily.length,
+    pushSubscriptions: tableCounts.push_subscriptions ?? existingPush.length,
+  };
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      mode,
+      sourceLabel,
+      remoteCounts,
+      currentFirestoreCounts: currentCounts,
+      currentD1Counts: currentCounts,
+      applied: {
+        created: 0,
+        mergedOrUpdated: 0,
+        skippedExisting: 0,
+        errors: 0,
+        errorSamples: [],
+      },
+      ...(params.includeExportedSnapshot ? { exportedSnapshot: rawPayload } : {}),
+    };
+  }
+
+  let created = 0;
+  let mergedOrUpdated = 0;
+  let skippedExisting = 0;
+  let errors = 0;
+  const errorSamples: string[] = [];
+  const trackErr = (label: string, err: unknown) => {
+    errors += 1;
+    if (errorSamples.length < 8) {
+      errorSamples.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const nowIso = new Date().toISOString();
+
+  // 1. Users
+  const userById = new Map(existingUsers.map((u) => [u.id, u]));
+  const userByEmail = new Map(existingUsers.map((u) => [u.email.toLowerCase(), u]));
+  for (let i = 0; i < bundle.users.length; i++) {
+    const u = bundle.users[i];
+    const rawId = normalizeUid(u.uid || u.id);
+    const uid = rawId && VALID_ID_RE.test(rawId) ? rawId : safeValidId(u.email || u.id, 'user', i);
+    const email = String(u.email || `${uid}@users.crovo.local`).trim().toLowerCase().slice(0, 160);
+    const safeEmail = email.length >= 3 ? email : `${uid}@users.crovo.local`;
+    const rawSerial = typeof (u.serialNumber ?? u.serial_number) === 'string'
+      ? String(u.serialNumber ?? u.serial_number).trim().toUpperCase()
+      : '';
+    const validSerial = /^CRV-\d+$/.test(rawSerial) ? rawSerial : null;
+
+    const existing = userById.get(uid) || userByEmail.get(safeEmail);
+    if (existing) {
+      if (validSerial && !existing.serialNumber) {
+        try {
+          await db.prepare('UPDATE users SET serial_number = ?, updated_at = ? WHERE id = ?').bind(validSerial, nowIso, existing.id).run();
+          mergedOrUpdated += 1;
+        } catch (err) {
+          trackErr(`users/${existing.id}`, err);
+        }
+      } else {
+        skippedExisting += 1;
+      }
+      continue;
+    }
+
+    const rawName = String(u.name || safeEmail.split('@')[0] || 'طالب').trim().slice(0, 80);
+    const safeName = rawName.length >= 2 ? rawName : `${rawName} طالب`.slice(0, 80);
+    try {
+      const saved = await upsertUserAndAllocateSerialD1(db, {
+        id: uid,
+        name: safeName,
+        email: safeEmail,
+        grade: u.grade === 'bac2' ? 'bac2' : 'bac1',
+        role: u.role === 'admin' ? 'admin' : 'user',
+        status: u.status === 'suspended' ? 'suspended' : 'active',
+        preferredSerial: validSerial,
+      });
+      userById.set(uid, saved);
+      userByEmail.set(safeEmail, saved);
+      created += 1;
+    } catch (err) {
+      trackErr(`users/${uid}`, err);
+    }
+  }
+
+  // 2. Orders
+  const existingOrderIds = new Set(existingOrders.map((o) => o.id));
+  for (let i = 0; i < bundle.orders.length; i++) {
+    const o = bundle.orders[i];
+    const id = safeValidId(o.id, 'ord', i);
+    if (existingOrderIds.has(id)) {
+      skippedExisting += 1;
+      continue;
+    }
+    const authorUid = normalizeUid(o.authorUid ?? o.userId ?? o.user_id) || 'guest_order';
+    const safeAuthor = VALID_ID_RE.test(authorUid) ? authorUid : 'guest_order';
+    const fullName = String(o.fullName ?? o.full_name ?? 'طالب').trim().slice(0, 120) || 'طالب CROVO';
+    const orderCode = String(o.orderCode ?? o.order_code ?? `CRV-${1000 + i}`).trim().slice(0, 40) || `CRV-${1000 + i}`;
+    try {
+      await createOrderD1(db, {
+        id,
+        orderCode,
+        authorUid: safeAuthor,
+        userSerialNumber: typeof (o.userSerialNumber ?? o.user_serial_number) === 'string'
+          ? String(o.userSerialNumber ?? o.user_serial_number).slice(0, 32)
+          : null,
+        userEmail: typeof (o.userEmail ?? o.user_email) === 'string'
+          ? String(o.userEmail ?? o.user_email).slice(0, 160)
+          : null,
+        fullName: fullName.length >= 2 ? fullName : 'طالب CROVO',
+        grade: o.grade === 'bac2' ? 'bac2' : 'bac1',
+        platformLabel: String(o.platformLabel ?? o.platform_label ?? 'QUREO').trim().slice(0, 160) || 'QUREO',
+        sectionDetails: String(o.sectionDetails ?? o.section_details ?? '').slice(0, 240),
+        platformUsername: String(o.platformUsername ?? o.platform_username ?? '-').trim().slice(0, 160) || '-',
+        encryptedPassword: typeof (o.encryptedPassword ?? o.encrypted_password) === 'string'
+          ? String(o.encryptedPassword ?? o.encrypted_password).slice(0, 2000)
+          : null,
+        passwordIv: typeof (o.passwordIv ?? o.password_iv) === 'string'
+          ? String(o.passwordIv ?? o.password_iv).slice(0, 120)
+          : null,
+        passwordAuthTag: typeof (o.passwordAuthTag ?? o.password_auth_tag) === 'string'
+          ? String(o.passwordAuthTag ?? o.password_auth_tag).slice(0, 120)
+          : null,
+        credentialsPurged: parseBool(o.credentialsPurged ?? o.credentials_purged),
+        oldPrice: Math.max(0, Math.min(100000, parseIntSafe(o.oldPrice ?? o.old_price, 100))),
+        finalPrice: Math.max(0, Math.min(100000, parseIntSafe(o.finalPrice ?? o.final_price, 50))),
+        offerApplied: parseBool(o.offerApplied ?? o.offer_applied),
+        paymentMethod: String(o.paymentMethod ?? o.payment_method ?? 'Vodafone Cash').trim().slice(0, 80) || 'Vodafone Cash',
+        paymentStatus: o.paymentStatus === 'paid' || o.paymentStatus === 'pending_review' || o.paymentStatus === 'refunded' ? o.paymentStatus : 'unpaid',
+        subscriptionStatus: o.subscriptionStatus === 'confirmed' || o.subscriptionStatus === 'active' || o.subscriptionStatus === 'cancelled' ? o.subscriptionStatus : 'pending_confirmation',
+        status: o.status === 'reviewing' || o.status === 'completed' || o.status === 'cancelled' ? o.status : 'new',
+        adminNote: typeof o.adminNote === 'string' ? o.adminNote.slice(0, 500) : null,
+        source: String(o.source || 'live_migration').slice(0, 40),
+        reviewedBy: null,
+        reviewedAt: null,
+        changeLog: [],
+        createdAt: typeof o.createdAt === 'string' && o.createdAt ? o.createdAt : nowIso,
+        updatedAt: typeof o.updatedAt === 'string' && o.updatedAt ? o.updatedAt : nowIso,
+      });
+      existingOrderIds.add(id);
+      created += 1;
+    } catch (err) {
+      trackErr(`orders/${id}`, err);
+    }
+  }
+
+  // 3. Comments (+ R2 image offload)
+  const existingCommentMap = new Map(existingComments.map((c) => [c.id, c]));
+  for (let i = 0; i < bundle.comments.length; i++) {
+    const c = bundle.comments[i];
+    const id = safeValidId(c.id, 'cmt', i);
+    const likesCount = Math.max(0, parseIntSafe(c.likesCount ?? c.likes_count, 0));
+    const existing = existingCommentMap.get(id);
+    if (existing) {
+      if (likesCount > existing.likesCount) {
+        try {
+          await db.prepare('UPDATE comments SET likes_count = ?, updated_at = ? WHERE id = ?').bind(likesCount, nowIso, id).run();
+          mergedOrUpdated += 1;
+        } catch (err) {
+          trackErr(`comments/${id}`, err);
+        }
+      } else {
+        skippedExisting += 1;
+      }
+      continue;
+    }
+
+    const content = String(c.content || '').trim().slice(0, 600);
+    if (content.length < 4) {
+      skippedExisting += 1;
+      continue;
+    }
+    const rawAuthorUid = normalizeUid(c.authorUid ?? c.userId ?? c.user_id ?? c.visitor_id) || 'legacy_user';
+    const authorUid = VALID_ID_RE.test(rawAuthorUid) && rawAuthorUid.length >= 4 ? rawAuthorUid : 'legacy_user';
+    const rawAuthorName = String(c.authorName ?? c.author_name ?? 'طالب').trim().slice(0, 60);
+    const rawGrade = String(c.grade ?? 'أولى بكالوريا').trim().slice(0, 60);
+
+    let avatarUrl: string | null = typeof (c.avatarDataUrl ?? c.avatarUrl) === 'string' ? String(c.avatarDataUrl ?? c.avatarUrl) : null;
+    let avatarR2Key: string | null = null;
+    if (avatarUrl && avatarUrl.startsWith('data:image/') && bucket) {
+      try {
+        const up = await uploadBase64DataUrlToR2(bucket, `comments/${id}/avatar`, avatarUrl, { maxBytes: 250_000 });
+        avatarUrl = up.publicUrl;
+        avatarR2Key = up.key;
+      } catch {
+        // Keep clean fallback
+      }
+    }
+
+    let beforeUrl: string | null = typeof (c.attachmentBeforeDataUrl ?? c.attachmentBeforeUrl ?? c.attachmentUrl) === 'string'
+      ? String(c.attachmentBeforeDataUrl ?? c.attachmentBeforeUrl ?? c.attachmentUrl)
+      : null;
+    let beforeR2Key: string | null = null;
+    if (beforeUrl && beforeUrl.startsWith('data:image/') && bucket) {
+      try {
+        const up = await uploadBase64DataUrlToR2(bucket, `comments/${id}/before`, beforeUrl, { maxBytes: 400_000 });
+        beforeUrl = up.publicUrl;
+        beforeR2Key = up.key;
+      } catch {
+        // Keep clean fallback
+      }
+    }
+
+    let afterUrl: string | null = typeof (c.attachmentAfterDataUrl ?? c.attachmentAfterUrl) === 'string'
+      ? String(c.attachmentAfterDataUrl ?? c.attachmentAfterUrl)
+      : null;
+    let afterR2Key: string | null = null;
+    if (afterUrl && afterUrl.startsWith('data:image/') && bucket) {
+      try {
+        const up = await uploadBase64DataUrlToR2(bucket, `comments/${id}/after`, afterUrl, { maxBytes: 400_000 });
+        afterUrl = up.publicUrl;
+        afterR2Key = up.key;
+      } catch {
+        // Keep clean fallback
+      }
+    }
+
+    try {
+      await createCommentD1(db, {
+        id,
+        authorUid,
+        authorName: rawAuthorName.length >= 2 ? rawAuthorName : 'طالب',
+        grade: rawGrade.length >= 2 ? rawGrade : 'أولى بكالوريا',
+        rating: Math.max(1, Math.min(5, parseIntSafe(c.rating, 5))),
+        content,
+        avatarUrl: avatarUrl && avatarUrl.length <= 120000 ? avatarUrl : null,
+        avatarR2Key,
+        attachmentBeforeUrl: beforeUrl && beforeUrl.length <= 320000 ? beforeUrl : null,
+        attachmentBeforeR2Key: beforeR2Key,
+        attachmentAfterUrl: afterUrl && afterUrl.length <= 320000 ? afterUrl : null,
+        attachmentAfterR2Key: afterR2Key,
+        targetType: c.targetType === 'lesson' ? 'lesson' : 'general',
+        targetGrade: c.targetGrade === 'bac1' || c.targetGrade === 'bac2' ? c.targetGrade : null,
+        targetSection: c.targetSection === 'js' || c.targetSection === 'py' || c.targetSection === 'fin' ? c.targetSection : null,
+        chapterNum: typeof c.chapterNum === 'number' ? c.chapterNum : null,
+        lessonOrder: typeof c.lessonOrder === 'number' ? c.lessonOrder : null,
+        lessonTitle: typeof c.lessonTitle === 'string' ? c.lessonTitle.slice(0, 120) : null,
+        questionKey: typeof c.questionKey === 'string' ? c.questionKey.slice(0, 128) : null,
+        orderCode: typeof c.orderCode === 'string' ? c.orderCode.slice(0, 40) : null,
+        source: String(c.source || 'live_migration').slice(0, 40),
+        isVerified: parseBool(c.isVerified ?? c.is_verified),
+        status: c.status === 'hidden' || c.status === 'flagged' || c.status === 'pending' ? c.status : 'approved',
+        likesCount,
+        reportsCount: Math.max(0, parseIntSafe(c.reportsCount ?? c.reports_count, 0)),
+        createdAt: typeof c.createdAt === 'string' && c.createdAt ? c.createdAt : nowIso,
+        updatedAt: typeof c.updatedAt === 'string' && c.updatedAt ? c.updatedAt : nowIso,
+      });
+      created += 1;
+    } catch (err) {
+      trackErr(`comments/${id}`, err);
+    }
+  }
+
+  // 4. Question Stats (Math.max)
+  for (const qs of bundle.questionStats) {
+    const existingCount = qStatsAgg.copyCounts[qs.questionKey] || 0;
+    if (existingCount > 0 && qs.copyCount <= existingCount) {
+      skippedExisting += 1;
+      continue;
+    }
+    try {
+      await db
+        .prepare(
+          `INSERT INTO question_stats (
+             question_key, grade, section, chapter_num, q_index, question_title, copy_count, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(question_key) DO UPDATE SET
+             copy_count = MAX(question_stats.copy_count, excluded.copy_count),
+             updated_at = excluded.updated_at`
+        )
+        .bind(qs.questionKey, qs.grade, qs.section, qs.chapterNum, qs.qIndex, qs.questionTitle, qs.copyCount, nowIso)
+        .run();
+      if (existingCount > 0) mergedOrUpdated += 1;
+      else created += 1;
+    } catch (err) {
+      trackErr(`question_stats/${qs.questionKey}`, err);
+    }
+  }
+
+  // 5. Tool Likes Counter
+  if (bundle.toolLikesCount > toolLikesState.count) {
+    try {
+      await db
+        .prepare(
+          `INSERT INTO tool_counters (id, count, updated_at) VALUES ('tool', ?, ?)
+           ON CONFLICT(id) DO UPDATE SET count = MAX(tool_counters.count, excluded.count), updated_at = excluded.updated_at`
+        )
+        .bind(bundle.toolLikesCount, nowIso)
+        .run();
+      mergedOrUpdated += 1;
+    } catch (err) {
+      trackErr('tool_counters/tool', err);
+    }
+  }
+
+  // 6. Polls
+  const existingPollMap = new Map(existingPolls.map((p) => [p.id, p]));
+  for (const p of bundle.polls) {
+    const pollId = safeValidId(p.id, 'poll', 0, 2, 80);
+    const existing = existingPollMap.get(pollId);
+    try {
+      if (!existing) {
+        await upsertPollD1(
+          db,
+          {
+            id: pollId,
+            question: p.question,
+            isOpen: p.isOpen,
+            allowMessage: true,
+            startsAt: p.startsAt || null,
+            endsAt: p.endsAt || null,
+            totalVotes: p.totalVotes,
+            options: p.options,
+            createdBy: params.actor || 'migration',
+            updatedBy: params.actor || 'migration',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          true
+        );
+        created += 1;
+      } else {
+        const mergedOpts = existing.options.map((eo) => {
+          const inc = p.options.find((o) => o.key === eo.key);
+          return { key: eo.key, label: eo.label, count: Math.max(eo.count, inc?.count || 0) };
+        });
+        await upsertPollD1(
+          db,
+          {
+            ...existing,
+            options: mergedOpts,
+            totalVotes: mergedOpts.reduce((s, o) => s + o.count, 0),
+            updatedBy: params.actor || 'migration',
+            updatedAt: nowIso,
+          },
+          false
+        );
+        mergedOrUpdated += 1;
+      }
+    } catch (err) {
+      trackErr(`polls/${pollId}`, err);
+    }
+  }
+
+  // 7. Analytics Daily
+  for (const d of bundle.dailyAnalytics) {
+    try {
+      await mergeAnalyticsDailyDeltaD1(
+        db,
+        {
+          day: d.day,
+          visits: d.visits,
+          uniqueVisitors: d.uniqueVisitors,
+          libraryOpens: d.libraryOpens,
+          searches: d.searches,
+          levelViews: {},
+          searchTerms: {},
+        },
+        'max'
+      );
+      mergedOrUpdated += 1;
+    } catch (err) {
+      trackErr(`analytics_daily/${d.day}`, err);
+    }
+  }
+
+  // 8. Push Subscriptions
+  const existingPushIds = new Set(existingPush.map((p) => p.id));
+  for (let i = 0; i < bundle.pushSubscriptions.length; i++) {
+    const s = bundle.pushSubscriptions[i];
+    const id = safeValidId(s.id, 'sub', i, 8, 80);
+    if (existingPushIds.has(id)) {
+      skippedExisting += 1;
+      continue;
+    }
+    const endpoint = String(s.endpoint || '');
+    const p256dh = String(s.p256dh || '');
+    const authKey = String(s.auth || '');
+    if (endpoint.length < 16 || p256dh.length < 8 || authKey.length < 4) continue;
+    try {
+      await upsertPushSubscriptionD1(db, {
+        id,
+        visitorId: safeValidId(s.visitorId ?? s.visitor_id, 'v', i, 1, 80),
+        endpoint: endpoint.slice(0, 1000),
+        p256dh: p256dh.slice(0, 300),
+        auth: authKey.slice(0, 160),
+        enabled: s.enabled !== undefined ? parseBool(s.enabled) : true,
+      });
+      existingPushIds.add(id);
+      created += 1;
+    } catch (err) {
+      trackErr(`push/${id}`, err);
+    }
+  }
+
+  // 9. Question Reports
+  const existingReportIds = new Set(existingReports.map((r) => r.id));
+  for (let i = 0; i < bundle.questionReports.length; i++) {
+    const r = bundle.questionReports[i];
+    const id = safeValidId(r.id, 'qrep', i);
+    if (existingReportIds.has(id)) {
+      skippedExisting += 1;
+      continue;
+    }
+    try {
+      await createQuestionReportD1(db, {
+        id,
+        questionKey: safeValidId(r.questionKey ?? r.question_key, 'qkey', i),
+        grade: r.grade === 'bac2' ? 'bac2' : 'bac1',
+        section: r.section === 'py' || r.section === 'fin' ? r.section : 'js',
+        chapterNum: Math.max(1, Math.min(200, parseIntSafe(r.chapterNum ?? r.chapter_num, 1))),
+        questionTitle: String(r.questionTitle ?? r.question_title ?? '').slice(0, 300),
+        userId: String(r.userId ?? r.reporterUid ?? 'guest_report').slice(0, 128),
+        userName: String(r.userName ?? 'طالب').slice(0, 80),
+        reason: String(r.description ?? r.reason ?? 'تبليغ عن إجابة').trim().slice(0, 600) || 'تبليغ عن إجابة',
+      });
+      existingReportIds.add(id);
+      created += 1;
+    } catch (err) {
+      trackErr(`question_reports/${id}`, err);
+    }
+  }
+
+  // 10. Ensure site_config/public exists if missing
+  const existingSiteCfg = await getSiteConfigRawD1(db);
+  if (!existingSiteCfg && (bundle.settingsRows.length > 0 || bundle.serviceRows.length > 0)) {
+    const base = buildDefaultSiteConfig();
+    await saveSiteConfigRawD1(
+      db,
+      {
+        ...base,
+        toolServices: DEFAULT_TOOL_SERVICES,
+        toolVideos: DEFAULT_TOOL_VIDEOS,
+      } as unknown as Record<string, unknown>,
+      params.actor || 'migration'
+    ).catch(() => {});
+  }
+
+  // 11. Notification logs
+  for (let i = 0; i < Math.min(bundle.notificationLogs.length, 50); i++) {
+    const l = bundle.notificationLogs[i];
+    const id = safeValidId(l.id, 'nlog', i);
+    try {
+      await insertNotificationLogD1(db, {
+        id,
+        title: String(l.title || '').slice(0, 160),
+        body: String(l.body || '').slice(0, 400),
+        sentCount: Math.max(0, parseIntSafe(l.sentCount ?? l.sent_count, 0)),
+        failedCount: Math.max(0, parseIntSafe(l.failedCount ?? l.failed_count, 0)),
+        expiredCount: 0,
+        actor: String(l.actor || params.actor || 'migration'),
+      });
+    } catch {
+      // Ignore duplicate log id
+    }
+  }
+
+  await insertAuditLogD1(db, {
+    actor: params.actor || 'admin',
+    action: 'import_live_migration',
+    targetType: 'system',
+    targetId: sourceLabel.slice(0, 120),
+    details: `D1 merge: +${created} created, ${mergedOrUpdated} updated, ${skippedExisting} skipped`,
+  }).catch(() => {});
+
+  return {
+    ok: true,
+    dryRun: false,
+    mode,
+    sourceLabel,
+    remoteCounts,
+    currentFirestoreCounts: currentCounts,
+    currentD1Counts: currentCounts,
+    applied: {
+      created,
+      mergedOrUpdated,
+      skippedExisting,
+      errors,
+      errorSamples: errorSamples.slice(0, 8),
     },
     ...(params.includeExportedSnapshot ? { exportedSnapshot: rawPayload } : {}),
   };

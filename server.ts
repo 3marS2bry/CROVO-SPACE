@@ -4,6 +4,10 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import type { Env } from './functions/_lib/types.ts';
+import { NodeFileEmergencyStore } from './server-store.ts';
+import { createNodeD1Database, type NodeD1Adapter } from './server-d1.ts';
+import { createNodeR2Bucket } from './server-r2.ts';
+import type { R2Bucket } from './functions/_lib/types.ts';
 
 type RouterModule = typeof import('./functions/_lib/router.ts');
 let routerPromise: Promise<RouterModule> | null = null;
@@ -14,8 +18,36 @@ function loadRouter(): Promise<RouterModule> {
   return routerPromise;
 }
 
+const defaultEmergencyStore = new NodeFileEmergencyStore();
+let singletonD1: NodeD1Adapter | null = null;
+let singletonR2: R2Bucket | null = null;
+
+function getDefaultNodeD1(): NodeD1Adapter {
+  if (!singletonD1) {
+    const dbPath =
+      process.env.CROVO_D1_PATH?.trim() ||
+      path.resolve(process.cwd(), '.crovo-data', 'crovo-d1.sqlite');
+    singletonD1 = createNodeD1Database(dbPath);
+  }
+  return singletonD1;
+}
+
+function getDefaultNodeR2(): R2Bucket {
+  if (!singletonR2) {
+    const r2Dir =
+      process.env.CROVO_R2_DIR?.trim() ||
+      path.resolve(process.cwd(), '.crovo-data', 'r2');
+    singletonR2 = createNodeR2Bucket(r2Dir);
+  }
+  return singletonR2;
+}
+
 function buildEnvFromProcess(extra?: Partial<Env>): Env {
+  const hasExplicitDb = extra && 'DB' in extra;
+  const hasExplicitBucket = extra && 'MEDIA_BUCKET' in extra;
   return {
+    DB: hasExplicitDb ? extra.DB : getDefaultNodeD1(),
+    MEDIA_BUCKET: hasExplicitBucket ? extra.MEDIA_BUCKET : getDefaultNodeR2(),
     FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
     FIREBASE_DATABASE_ID: process.env.FIREBASE_DATABASE_ID,
     FIREBASE_API_KEY: process.env.FIREBASE_API_KEY,
@@ -30,12 +62,15 @@ function buildEnvFromProcess(extra?: Partial<Env>): Env {
     VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
     VAPID_SUBJECT: process.env.VAPID_SUBJECT,
     PUSH_CRON_SECRET: process.env.PUSH_CRON_SECRET,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    CROVO_MODE_SECRET: process.env.CROVO_MODE_SECRET,
     NODE_ENV: process.env.NODE_ENV,
+    EMERGENCY_STORE: defaultEmergencyStore,
     ...extra,
   };
 }
 
-function toWebRequest(req: ExpressRequest): Request {
+function toWebRequest(req: ExpressRequest, signal?: AbortSignal): Request {
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
   const url = `${proto}://${host}${req.originalUrl}`;
@@ -43,11 +78,19 @@ function toWebRequest(req: ExpressRequest): Request {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    // Prevent clients from spoofing edge-only proxy IP headers when running on Node/Express
+    if (lower === 'cf-connecting-ip' || lower === 'true-client-ip') continue;
     if (Array.isArray(v)) {
       headers.set(k, v.join(', '));
     } else {
       headers.set(k, v);
     }
+  }
+
+  const resolvedIp = (req.ip || req.socket?.remoteAddress || '').trim();
+  if (resolvedIp) {
+    headers.set('cf-connecting-ip', resolvedIp);
   }
 
   const method = req.method.toUpperCase();
@@ -63,6 +106,7 @@ function toWebRequest(req: ExpressRequest): Request {
     method,
     headers,
     body,
+    ...(signal ? { signal } : {}),
   });
 }
 
@@ -146,12 +190,52 @@ export interface CreateServerOptions {
 export async function createCrovoApp(options: CreateServerOptions = {}) {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Never expose internal source study/audit artifacts publicly over HTTP
+  app.use((req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
+    const cleanPath = (req.path || '').toLowerCase();
+    if (
+      /\/assets\/aistudio\/.*\.(md|pdf|txt|json)$/i.test(cleanPath) ||
+      cleanPath.includes('t_41561cc2') ||
+      cleanPath.includes('550cdd07')
+    ) {
+      res.status(404).type('text/plain').send('Not Found');
+      return;
+    }
+    next();
+  });
+
+  // Strict 24 KB payload guard on /api/tutor/chat before Express parses body
+  app.use('/api/tutor/chat', (req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
+    const contentLength = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(contentLength) && contentLength > 24 * 1024) {
+      res.status(413).json({
+        ok: false,
+        error: 'حجم الرسالة أو السياق المرسل كبير جداً. من فضلك اختصر السؤال وأعد المحاولة.',
+      });
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '4mb' }));
 
   app.all('/api/*', async (req: ExpressRequest, res: ExpressResponse) => {
+    const abortController = new AbortController();
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const onClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort('client_disconnected');
+        if (activeReader) {
+          void activeReader.cancel('client_disconnected').catch(() => {});
+        }
+      }
+    };
+    res.on('close', onClose);
+
     try {
       const { handleApiRequest } = await loadRouter();
-      const webReq = toWebRequest(req);
+      const webReq = toWebRequest(req, abortController.signal);
       const webRes = await handleApiRequest(webReq, buildEnvFromProcess(options.envOverrides));
 
       res.status(webRes.status);
@@ -167,12 +251,54 @@ export async function createCrovoApp(options: CreateServerOptions = {}) {
         res.setHeader('Set-Cookie', setCookies);
       }
 
+      const contentType = (webRes.headers.get('content-type') || '').toLowerCase();
+      if (webRes.body && contentType.includes('text/event-stream')) {
+        res.setHeader('Content-Encoding', 'identity');
+        res.socket?.setNoDelay?.(true);
+        res.flushHeaders?.();
+        const reader = webRes.body.getReader();
+        activeReader = reader;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (res.writableEnded || abortController.signal.aborted) {
+              await reader.cancel('client_disconnected').catch(() => {});
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              res.write(Buffer.from(value));
+            }
+          }
+        } catch {
+          // Client disconnected or stream closed cleanly
+        } finally {
+          activeReader = null;
+          res.off('close', onClose);
+          try {
+            await reader.cancel().catch(() => {});
+          } catch {
+            // Ignore already-closed reader
+          }
+          if (!res.writableEnded) {
+            res.end();
+          }
+        }
+        return;
+      }
+
       const buf = Buffer.from(await webRes.arrayBuffer());
+      res.off('close', onClose);
       res.send(buf);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Internal server error',
-      });
+      res.off('close', onClose);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Internal server error',
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
@@ -201,6 +327,11 @@ export async function createCrovoApp(options: CreateServerOptions = {}) {
           if (isAdminRoute) {
             res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
           }
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
           const html = cachedIndexHtml
             .replace(/https:\/\/crovo-space\.ai\.studio\/og-cover\.jpg(\?v=\d+)?/g, `${origin}/og-cover.jpg?v=2`)
             .replace(/<link rel="canonical" href="https:\/\/crovo-space\.ai\.studio\/" \/>/g, `<link rel="canonical" href="${origin}${safePath}" />`)
@@ -270,11 +401,47 @@ export async function createCrovoApp(options: CreateServerOptions = {}) {
 
 async function main() {
   const port = Number(process.env.PORT || 3000);
+  const env = buildEnvFromProcess();
   const { app, warmup } = await createCrovoApp({ deferSetup: true });
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`CROVO SPACE server (Firebase Firestore) running on http://localhost:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`CROVO SPACE server (Cloudflare D1 + R2) running on http://localhost:${port}`);
     warmup();
   });
+
+  const runServerAnalyticsFlush = async (reason: string) => {
+    try {
+      const { flushPendingAnalyticsFromEnv } = await loadRouter();
+      await flushPendingAnalyticsFromEnv(env, { reason });
+    } catch {
+      // Non-blocking flush safety net; KV/local emergency store preserves unsent deltas
+    }
+  };
+
+  const flushTimer = setInterval(() => {
+    void runServerAnalyticsFlush('node_periodic_interval');
+  }, 180_000);
+  flushTimer.unref?.();
+
+  let shuttingDown = false;
+  const handleShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(flushTimer);
+    void runServerAnalyticsFlush(`node_shutdown_${signal}`).finally(() => {
+      try {
+        singletonD1?.close();
+      } catch {
+        // ignore close errors
+      }
+      server.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 3000).unref?.();
+    });
+  };
+
+  process.once('SIGINT', () => handleShutdown('SIGINT'));
+  process.once('SIGTERM', () => handleShutdown('SIGTERM'));
 }
 
 const isEntrypoint =

@@ -22,44 +22,67 @@ import { FirstVisitWelcomeModal } from './components/FirstVisitWelcomeModal';
 import { TelegramInviteModal } from './components/TelegramInviteModal';
 import { CommentsSection } from './components/CommentsSection';
 import { HelpCenterSection } from './components/HelpCenterSection';
+import type { IdrisContextPayload } from './components/IdrisTutorModal';
 import { AdSlot } from './components/ads/AdSlot';
 import { AdOverlayManager } from './components/ads/AdOverlayManager';
 import type { AdActionHandlers } from './components/ads/AdUnitRenderer';
 import { resolveAdEffectiveStatus } from './utils/adSystem';
-import { AcademicGrade, Chapter, SectionType } from './types';
-import { api, PublicConfig } from './utils/api';
+import { NewsTickerBar } from './components/NewsTickerBar';
+import { BreakingNewsAlert } from './components/BreakingNewsAlert';
+import { NewsPage } from './components/NewsPage';
+import { BooksLibraryPage } from './components/BooksLibraryPage';
+import { AcademicGrade, Chapter, NewsItemRecord, SectionType } from './types';
+import { api, ApiError, PublicConfig } from './utils/api';
 import {
   ensureBootstrap,
   getCachedConfig,
   getCachedLibrary,
-  prefetchOtherLibrarySections,
+  getCachedNews,
+  isConfigFresh,
+  isLibraryFresh,
   setFastConfig,
   setFastLibrary,
+  setFastNews,
   subscribeFastStore,
 } from './utils/fastStore';
+import {
+  isNewsItemValidClient,
+  subscribeActiveNewsCloud,
+  subscribeSiteConfigCloud,
+} from './utils/cloudStore';
 import {
   isOfferActiveClient,
   LIBRARY_AD_DELAY_MS,
   shouldShowTimedLibraryAd,
 } from './utils/rules';
 import { applyRouteSeo } from './utils/seo';
+import { recordDailyActivity } from './utils/streak';
 import {
   isEligibleForReturnReviewPrompt,
   loadPostWhatsAppReviewState,
   PostWhatsAppReviewState,
 } from './utils/orderDraft';
+import { OFFICIAL_WHATSAPP_DIGITS, resolveActiveWhatsappDigits } from './config/contact';
 
 function lazyWithRetry<T extends React.ComponentType<any>>(
-  importer: () => Promise<{ default: T }>
+  importer: () => Promise<{ default: T }>,
+  devModulePath?: string
 ): React.LazyExoticComponent<T> {
   return lazy(async () => {
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        if (attempt > 0 && import.meta.env.DEV && devModulePath) {
+          const bustUrl = `${devModulePath}?retry=${Date.now()}_${attempt}`;
+          const mod = (await import(/* @vite-ignore */ bustUrl)) as Record<string, unknown>;
+          const exported = (mod.default ||
+            Object.values(mod).find((v) => typeof v === 'function')) as T | undefined;
+          if (exported) return { default: exported };
+        }
         return await importer();
       } catch (err) {
         lastError = err;
-        await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
     }
     throw lastError;
@@ -87,13 +110,22 @@ class LazyErrorBoundary extends React.Component<
             <p className="text-sm font-bold text-slate-800">
               حدث انقطاع مؤقت أثناء تحميل هذا القسم.
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="clay-btn px-5 py-2.5 rounded-2xl text-xs font-bold text-indigo-600"
-            >
-              إعادة تحميل الصفحة
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false })}
+                className="clay-apple-blue px-5 py-2.5 rounded-2xl text-xs font-bold text-white cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="clay-btn px-5 py-2.5 rounded-2xl text-xs font-bold text-indigo-600 cursor-pointer"
+              >
+                إعادة تحميل الصفحة
+              </button>
+            </div>
           </div>
         </div>
       );
@@ -102,24 +134,38 @@ class LazyErrorBoundary extends React.Component<
   }
 }
 
-// Lazy-loaded secondary views and modals with automatic retry
-const ToolDetailsPage = lazyWithRetry(() =>
-  import('./components/ToolDetailsPage').then((m) => ({ default: m.ToolDetailsPage }))
+// Lazy-loaded secondary views and modals with automatic cache-busting retry
+const ToolDetailsPage = lazyWithRetry(
+  () => import('./components/ToolDetailsPage').then((m) => ({ default: m.ToolDetailsPage })),
+  '/src/components/ToolDetailsPage.tsx'
 );
-const AdminDashboard = lazyWithRetry(() =>
-  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+const StudentToolsPage = lazyWithRetry(
+  () => import('./components/tools/StudentToolsPage').then((m) => ({ default: m.StudentToolsPage })),
+  '/src/components/tools/StudentToolsPage.tsx'
 );
-const SubscriptionModal = lazyWithRetry(() =>
-  import('./components/SubscriptionModal').then((m) => ({ default: m.SubscriptionModal }))
+const AdminDashboard = lazyWithRetry(
+  () => import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard })),
+  '/src/components/AdminDashboard.tsx'
 );
-const QuranPlayer = lazyWithRetry(() =>
-  import('./components/QuranPlayer').then((m) => ({ default: m.QuranPlayer }))
+const SubscriptionModal = lazyWithRetry(
+  () => import('./components/SubscriptionModal').then((m) => ({ default: m.SubscriptionModal })),
+  '/src/components/SubscriptionModal.tsx'
 );
-const ReturnReviewPrompt = lazyWithRetry(() =>
-  import('./components/ReturnReviewPrompt').then((m) => ({ default: m.ReturnReviewPrompt }))
+const QuranPlayer = lazyWithRetry(
+  () => import('./components/QuranPlayer').then((m) => ({ default: m.QuranPlayer })),
+  '/src/components/QuranPlayer.tsx'
+);
+const ReturnReviewPrompt = lazyWithRetry(
+  () => import('./components/ReturnReviewPrompt').then((m) => ({ default: m.ReturnReviewPrompt })),
+  '/src/components/ReturnReviewPrompt.tsx'
+);
+const IdrisTutorModal = lazyWithRetry(
+  () => import('./components/IdrisTutorModal').then((m) => ({ default: m.IdrisTutorModal })),
+  '/src/components/IdrisTutorModal.tsx'
 );
 
 const LIBRARY_AD_DISMISSED_KEY = 'crovo_library_ad_dismissed_at';
+const OWNER_ADMIN_EMAIL = '3mars7bry@gmail.com';
 
 function resolveInitialView(): AppView {
   if (typeof window === 'undefined') return 'library';
@@ -133,6 +179,10 @@ function resolveInitialView(): AppView {
     return 'admin';
   }
   if (path === '/reviews') return 'reviews';
+  if (path === '/news') return 'news';
+  if (path === '/books') return 'books';
+  if (path === '/tools' || path.startsWith('/tools/')) return 'tools';
+  if (path === '/idris' || path.startsWith('/idris/')) return 'idris';
   if (path === '/tool') return 'toolDetails';
   return 'library';
 }
@@ -144,10 +194,15 @@ const SectionSkeleton: React.FC = () => (
 );
 
 function AppContent() {
-  const { isAuthModalOpen, openAuthModal } = useAuth();
+  const { user, isAuthModalOpen, openAuthModal } = useAuth();
   const { isOpen: isTelegramModalOpen } = useTelegramModal();
   const [activeView, setActiveView] = useState<AppView>(resolveInitialView);
+  const [toolsNavNonce, setToolsNavNonce] = useState(0);
   const [isWelcomeModalOpen, setIsWelcomeModalOpen] = useState(false);
+  const [idrisContext, setIdrisContext] = useState<IdrisContextPayload | null>(null);
+  const idrisReturnViewRef = useRef<AppView>(
+    resolveInitialView() === 'idris' || resolveInitialView() === 'admin' ? 'library' : resolveInitialView()
+  );
 
   const [siteConfig, setSiteConfig] = useState<PublicConfig | null>(() => getCachedConfig());
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(() => {
@@ -191,17 +246,26 @@ function AppContent() {
         }
       }
     });
-    const timer = window.setInterval(loadSiteConfig, 120000);
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isConfigFresh()) {
+        void loadSiteConfig();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     return () => {
       unsubFast();
-      window.clearInterval(timer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [loadSiteConfig]);
 
-  // Idle-preload secondary lazy views (ToolDetailsPage, SubscriptionModal) so switching pages is instantaneous
+  // Idle-preload secondary lazy views (StudentToolsPage, ToolDetailsPage, SubscriptionModal) so switching pages is instantaneous
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const preloadPages = () => {
+      void import('./components/tools/StudentToolsPage').catch(() => {});
       void import('./components/ToolDetailsPage').catch(() => {});
       void import('./components/SubscriptionModal').catch(() => {});
       if (activeView === 'admin') {
@@ -212,6 +276,74 @@ function AppContent() {
     return () => window.clearTimeout(timer);
   }, [activeView]);
 
+  useEffect(() => {
+    const unsubCloudCfg = subscribeSiteConfigCloud((partial) => {
+      setSiteConfig((prev) => (prev ? { ...prev, ...partial } : prev));
+    });
+    return () => {
+      unsubCloudCfg();
+    };
+  }, []);
+
+  const [newsItems, setNewsItems] = useState<NewsItemRecord[]>(() => getCachedNews() || []);
+  const [newsClockMs, setNewsClockMs] = useState<number>(() => Date.now());
+
+  const refreshNewsFromApi = useCallback(async () => {
+    try {
+      const res = await api.getNews();
+      const next = res.news || [];
+      setNewsItems(next);
+      setFastNews(next);
+    } catch {
+      // Keep existing cached news on transient errors
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let gotCloudSnapshot = false;
+
+    const unsubNews = subscribeActiveNewsCloud(
+      (items) => {
+        if (cancelled) return;
+        gotCloudSnapshot = true;
+        setNewsItems(items);
+        setFastNews(items);
+      },
+      () => {
+        if (!cancelled) void refreshNewsFromApi();
+      }
+    );
+
+    void refreshNewsFromApi();
+    const pollTimer = window.setInterval(() => {
+      if (!gotCloudSnapshot) {
+        void refreshNewsFromApi();
+      }
+    }, 45_000);
+
+    const clockTimer = window.setInterval(() => {
+      setNewsClockMs(Date.now());
+    }, 15_000);
+
+    return () => {
+      cancelled = true;
+      unsubNews();
+      window.clearInterval(pollTimer);
+      window.clearInterval(clockTimer);
+    };
+  }, [refreshNewsFromApi]);
+
+  const activeValidNews = useMemo(
+    () => newsItems.filter((item) => isNewsItemValidClient(item, newsClockMs + serverOffsetMs)),
+    [newsItems, newsClockMs, serverOffsetMs]
+  );
+
+  const urgentNewsCount = useMemo(
+    () => activeValidNews.filter((item) => item.isUrgent).length,
+    [activeValidNews]
+  );
+
   const effectiveConfig: PublicConfig | null = React.useMemo(() => {
     if (!siteConfig) return null;
     return {
@@ -219,6 +351,17 @@ function AppContent() {
       offerActive: isOfferActiveClient(siteConfig, Date.now() + serverOffsetMs),
     };
   }, [siteConfig, serverOffsetMs]);
+
+  const competitionMode = Boolean(effectiveConfig?.competitionMode);
+
+  useEffect(() => {
+    if (competitionMode && (activeView === 'toolDetails' || activeView === 'reviews')) {
+      setActiveView('library');
+      if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+        window.history.replaceState(null, '', '/');
+      }
+    }
+  }, [competitionMode, activeView]);
 
   useEffect(() => {
     applyRouteSeo(activeView);
@@ -241,7 +384,15 @@ function AppContent() {
   }, [activeView]);
 
   const navigateToView = useCallback((view: AppView) => {
-    setActiveView(view);
+    setActiveView((prev) => {
+      if (view === 'idris' && prev !== 'idris' && prev !== 'admin') {
+        idrisReturnViewRef.current = prev;
+      }
+      return view;
+    });
+    if (view === 'tools') {
+      setToolsNavNonce((n) => n + 1);
+    }
     if (typeof window !== 'undefined') {
       const targetPath =
         view === 'admin'
@@ -250,6 +401,14 @@ function AppContent() {
           ? '/tool'
           : view === 'reviews'
           ? '/reviews'
+          : view === 'news'
+          ? '/news'
+          : view === 'books'
+          ? '/books'
+          : view === 'tools'
+          ? '/tools'
+          : view === 'idris'
+          ? '/idris'
           : '/';
       if (window.location.pathname !== targetPath || window.location.hash === '#admin') {
         window.history.pushState(null, '', targetPath);
@@ -302,7 +461,12 @@ function AppContent() {
   const effectiveChapters = chapters;
 
   const loadLibrarySection = useCallback(
-    async (grade: AcademicGrade, section: SectionType, signal?: AbortSignal, bypassCache = false) => {
+    async (
+      grade: AcademicGrade,
+      section: SectionType,
+      isCancelled?: () => boolean,
+      bypassCache = false
+    ) => {
       const cacheKey = `${grade}:${section}`;
       const memHit = !bypassCache ? libraryCacheRef.current.get(cacheKey) : undefined;
       const swrHit = !bypassCache ? memHit || getCachedLibrary(grade, section) : undefined;
@@ -311,7 +475,8 @@ function AppContent() {
         libraryCacheRef.current.set(cacheKey, swrHit);
         setChapters(swrHit);
         setLoadingChapters(false);
-        if (sessionSyncedSectionsRef.current.has(cacheKey)) {
+        if (sessionSyncedSectionsRef.current.has(cacheKey) || (initialBootstrapRanRef.current && isLibraryFresh(grade, section))) {
+          sessionSyncedSectionsRef.current.add(cacheKey);
           return;
         }
       } else {
@@ -322,33 +487,31 @@ function AppContent() {
         if (!bypassCache && !initialBootstrapRanRef.current) {
           initialBootstrapRanRef.current = true;
           const boot = await ensureBootstrap(grade, section);
-          if (signal?.aborted) return;
+          if (isCancelled?.()) return;
           libraryCacheRef.current.set(cacheKey, boot.library.chapters);
           sessionSyncedSectionsRef.current.add(cacheKey);
           setChapters(boot.library.chapters);
           setLoadingChapters(false);
-          prefetchOtherLibrarySections(grade, section);
           return;
         }
 
-        const res = await api.getLibrary(grade, section, signal);
-        if (signal?.aborted) return;
+        const res = await api.getLibrary(grade, section);
+        if (isCancelled?.()) return;
         libraryCacheRef.current.set(cacheKey, res.chapters);
         sessionSyncedSectionsRef.current.add(cacheKey);
         setFastLibrary(grade, section, res.chapters);
         setChapters(res.chapters);
         setLoadingChapters(false);
-        prefetchOtherLibrarySections(grade, section);
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if ((err instanceof DOMException && err.name === 'AbortError') || (err instanceof ApiError && err.isCancelled)) return;
         if (swrHit && swrHit.length > 0) {
-          if (!signal?.aborted) setLoadingChapters(false);
+          if (!isCancelled?.()) setLoadingChapters(false);
           return;
         }
         // Fallback: lazily import static data module only if API unavailable
         try {
           const mod = await import('./data/chaptersData');
-          if (signal?.aborted) return;
+          if (isCancelled?.()) return;
           const fallback =
             grade === 'bac1'
               ? mod.chaptersBac1Js
@@ -362,7 +525,7 @@ function AppContent() {
         } catch {
           // ignore
         } finally {
-          if (!signal?.aborted) setLoadingChapters(false);
+          if (!isCancelled?.()) setLoadingChapters(false);
         }
       }
     },
@@ -377,9 +540,11 @@ function AppContent() {
 
   useEffect(() => {
     if (activeView === 'admin') return;
-    const controller = new AbortController();
-    loadLibrarySection(academicGrade, effectiveSection, controller.signal);
-    return () => controller.abort();
+    let cancelled = false;
+    void loadLibrarySection(academicGrade, effectiveSection, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [academicGrade, effectiveSection, activeView, loadLibrarySection]);
 
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
@@ -433,7 +598,7 @@ function AppContent() {
   }, [delayMs]);
 
   useEffect(() => {
-    if (!hasReachedAdDelay || hasShownAdThisVisit) return;
+    if (competitionMode || !hasReachedAdDelay || hasShownAdThisVisit) return;
     let lastDismissedAtMs: number | null = null;
     try {
       const raw = localStorage.getItem(LIBRARY_AD_DISMISSED_KEY);
@@ -455,7 +620,11 @@ function AppContent() {
       : true;
     const unitPageOk = libraryPopupUnit
       ? libraryPopupUnit.behavior.pages.includes('all') ||
-        libraryPopupUnit.behavior.pages.includes(activeView === 'admin' ? 'library' : activeView)
+        libraryPopupUnit.behavior.pages.includes(
+          activeView === 'admin' || activeView === 'news' || activeView === 'tools' || activeView === 'idris'
+            ? 'library'
+            : activeView
+        )
       : true;
 
     const canShow =
@@ -463,7 +632,7 @@ function AppContent() {
       unitDeviceOk &&
       unitPageOk &&
       shouldShowTimedLibraryAd({
-        enabled: effectiveConfig?.libraryAd.enabled ?? true,
+        enabled: effectiveConfig?.libraryAd?.enabled ?? true,
         isAdminView: activeView === 'admin',
         hasOtherModalOpen:
           isSubModalOpen || isQuranModalOpen || isAuthModalOpen || isWelcomeModalOpen || isTelegramModalOpen,
@@ -477,9 +646,10 @@ function AppContent() {
       setHasShownAdThisVisit(true);
     }
   }, [
+    competitionMode,
     hasReachedAdDelay,
     hasShownAdThisVisit,
-    effectiveConfig?.libraryAd.enabled,
+    effectiveConfig?.libraryAd?.enabled,
     effectiveConfig?.libraryAd?.cooldownHours,
     libraryPopupUnit,
     serverOffsetMs,
@@ -533,12 +703,12 @@ function AppContent() {
   }, []);
 
   const checkReturnReviewEligibility = useCallback(() => {
-    if (activeView === 'admin' || isSubModalOpen || isQuranModalOpen) return;
+    if (competitionMode || activeView === 'admin' || isSubModalOpen || isQuranModalOpen) return;
     const state = loadPostWhatsAppReviewState();
     if (isEligibleForReturnReviewPrompt(state)) {
       setReturnReviewState(state);
     }
-  }, [activeView, isSubModalOpen, isQuranModalOpen]);
+  }, [competitionMode, activeView, isSubModalOpen, isQuranModalOpen]);
 
   useEffect(() => {
     checkReturnReviewEligibility();
@@ -575,6 +745,7 @@ function AppContent() {
     xpRef.current = nextXp;
     localStorage.setItem('student_xp', String(nextXp));
     setXp(nextXp);
+    recordDailyActivity();
   }, []);
 
   const handleCopyTrigger = useCallback(() => {
@@ -624,11 +795,12 @@ function AppContent() {
     sessionSyncedSectionsRef.current.clear();
     loadSiteConfig();
     loadLibrarySection(academicGrade, effectiveSection, undefined, true);
-  }, [loadSiteConfig, loadLibrarySection, academicGrade, effectiveSection]);
+    void refreshNewsFromApi();
+  }, [loadSiteConfig, loadLibrarySection, academicGrade, effectiveSection, refreshNewsFromApi]);
 
   const adminWhatsappDisplay = useMemo(
-    () => effectiveConfig?.adminWhatsappDisplay || '201550324450',
-    [effectiveConfig?.adminWhatsappDisplay]
+    () => resolveActiveWhatsappDigits(effectiveConfig) || OFFICIAL_WHATSAPP_DIGITS,
+    [effectiveConfig]
   );
 
   const adActions: AdActionHandlers = useMemo(
@@ -655,7 +827,7 @@ function AppContent() {
   return (
     <div className="min-h-screen bg-[#EEF2F7] text-slate-800 font-['iOS15Arabic',_'Cairo',_sans-serif] flex flex-col relative selection:bg-indigo-500 selection:text-white">
       <div className="sticky top-0 z-40 w-full">
-        {activeView !== 'admin' && (
+        {activeView !== 'admin' && !competitionMode && (
           <div className="w-full shadow-xs">
             <PromoTopBanner
               config={effectiveConfig}
@@ -665,7 +837,7 @@ function AppContent() {
               onOpenReviews={openReviewsPage}
               onScrollToLibrary={scrollToLibrary}
               onScrollToHelp={scrollToHelp}
-              activeView={activeView}
+              activeView={activeView === 'news' || activeView === 'tools' || activeView === 'idris' ? 'library' : activeView}
             />
           </div>
         )}
@@ -675,20 +847,52 @@ function AppContent() {
             activeView={activeView}
             onSelectView={navigateToView}
             onOpenHelp={scrollToHelp}
+            onOpenIdris={() => navigateToView('idris')}
             xp={xp}
             level={currentLevel}
+            urgentNewsCount={urgentNewsCount}
+            competitionMode={competitionMode}
           />
         </div>
+
+        {activeView !== 'admin' && (
+          <NewsTickerBar items={activeValidNews} onOpenNewsPage={() => navigateToView('news')} />
+        )}
       </div>
 
-      <main className="flex-1">
+      <main className="flex-1 flex flex-col">
         {activeView === 'admin' ? (
           <LazyErrorBoundary>
             <Suspense fallback={<SectionSkeleton />}>
               <AdminDashboard onBackToSite={exitAdminView} onConfigUpdated={handleAdminConfigUpdated} />
             </Suspense>
           </LazyErrorBoundary>
-        ) : activeView === 'reviews' ? (
+        ) : activeView === 'news' ? (
+          <NewsPage items={activeValidNews} onBackToLibrary={() => navigateToView('library')} />
+        ) : activeView === 'books' ? (
+          <BooksLibraryPage onBackToLibrary={() => navigateToView('library')} />
+        ) : activeView === 'tools' ? (
+          <LazyErrorBoundary>
+            <Suspense fallback={<SectionSkeleton />}>
+              <StudentToolsPage
+                onBackToLibrary={() => navigateToView('library')}
+                resetNonce={toolsNavNonce}
+              />
+            </Suspense>
+          </LazyErrorBoundary>
+        ) : activeView === 'idris' ? (
+          <LazyErrorBoundary>
+            <Suspense fallback={<SectionSkeleton />}>
+              <IdrisTutorModal
+                isOpen
+                pageMode
+                initialContext={idrisContext}
+                onClose={() => navigateToView(idrisReturnViewRef.current)}
+                onClearContext={() => setIdrisContext(null)}
+              />
+            </Suspense>
+          </LazyErrorBoundary>
+        ) : activeView === 'reviews' && !competitionMode ? (
           <>
             <AdSlot
               placement="reviews_page"
@@ -701,7 +905,7 @@ function AppContent() {
           </>
         ) : (
           <>
-            {activeView === 'toolDetails' ? (
+            {activeView === 'toolDetails' && !competitionMode ? (
               <>
                 <AdSlot
                   placement="tool_page"
@@ -722,52 +926,62 @@ function AppContent() {
               </>
             ) : (
               <>
-                <OptionalWelcomeBanner
-                  adUnit={welcomeBannerUnit}
-                  config={effectiveConfig}
-                  onOpenSubscription={openSubscriptionModal}
-                  onExploreTool={openToolDetails}
-                  onOpenReviews={openReviewsPage}
-                />
+                {!competitionMode && (
+                  <>
+                    <OptionalWelcomeBanner
+                      adUnit={welcomeBannerUnit}
+                      config={effectiveConfig}
+                      onOpenSubscription={openSubscriptionModal}
+                      onExploreTool={openToolDetails}
+                      onOpenReviews={openReviewsPage}
+                    />
 
-                <AdSlot
-                  placement="hero_above"
-                  view="library"
-                  config={effectiveConfig}
-                  serverOffsetMs={serverOffsetMs}
-                  actions={adActions}
-                />
+                    <AdSlot
+                      placement="hero_above"
+                      view="library"
+                      config={effectiveConfig}
+                      serverOffsetMs={serverOffsetMs}
+                      actions={adActions}
+                    />
+                  </>
+                )}
 
                 <HeroSection
                   onScrollToLibrary={scrollToLibrary}
                   onOpenToolDetails={openToolDetails}
                   onOpenSubscription={openSubscriptionModal}
+                  onOpenBooks={() => navigateToView('books')}
+                  competitionMode={competitionMode}
                 />
 
-                <HeroPromoSection
-                  config={effectiveConfig}
-                  onExploreTool={openToolDetails}
-                  onOpenSubscription={openSubscriptionModal}
-                  onOpenReviews={openReviewsPage}
-                  onScrollToLibrary={scrollToLibrary}
-                  onScrollToHelp={scrollToHelp}
-                />
+                {!competitionMode && (
+                  <>
+                    <HeroPromoSection
+                      config={effectiveConfig}
+                      onExploreTool={openToolDetails}
+                      onOpenSubscription={openSubscriptionModal}
+                      onOpenReviews={openReviewsPage}
+                      onScrollToLibrary={scrollToLibrary}
+                      onScrollToHelp={scrollToHelp}
+                    />
 
-                <AdSlot
-                  placement="hero_below"
-                  view="library"
-                  config={effectiveConfig}
-                  serverOffsetMs={serverOffsetMs}
-                  actions={adActions}
-                />
+                    <AdSlot
+                      placement="hero_below"
+                      view="library"
+                      config={effectiveConfig}
+                      serverOffsetMs={serverOffsetMs}
+                      actions={adActions}
+                    />
 
-                <AdSlot
-                  placement="library_top"
-                  view="library"
-                  config={effectiveConfig}
-                  serverOffsetMs={serverOffsetMs}
-                  actions={adActions}
-                />
+                    <AdSlot
+                      placement="library_top"
+                      view="library"
+                      config={effectiveConfig}
+                      serverOffsetMs={serverOffsetMs}
+                      actions={adActions}
+                    />
+                  </>
+                )}
 
                 <SolutionsLibrary
                   chapters={effectiveChapters}
@@ -781,79 +995,125 @@ function AppContent() {
                   onCopyTrigger={handleCopyTrigger}
                   onOpenToolDetails={openToolDetails}
                   onOpenSubscription={openSubscriptionModal}
+                  competitionMode={competitionMode}
+                  onAskIdris={(ctx) => {
+                    const gradeLabel = academicGrade === 'bac1' ? 'أولى بكالوريا' : 'تانية بكالوريا';
+                    const subjectLabel =
+                      activeSection === 'js'
+                        ? 'Java (QUREO)'
+                        : activeSection === 'py'
+                        ? 'Python (QUREO)'
+                        : 'الثقافة المالية';
+                    setIdrisContext({
+                      grade: gradeLabel,
+                      subject: subjectLabel,
+                      ...ctx,
+                    });
+                    navigateToView('idris');
+                  }}
                 />
 
-                <AdSlot
-                  placement="library_bottom"
-                  view="library"
-                  config={effectiveConfig}
-                  serverOffsetMs={serverOffsetMs}
-                  actions={adActions}
-                />
+                {!competitionMode && (
+                  <AdSlot
+                    placement="library_bottom"
+                    view="library"
+                    config={effectiveConfig}
+                    serverOffsetMs={serverOffsetMs}
+                    actions={adActions}
+                  />
+                )}
               </>
             )}
 
             <PollSection />
 
-            <CommentsSection onOpenAllReviews={openReviewsPage} />
+            {!competitionMode && <CommentsSection onOpenAllReviews={openReviewsPage} />}
 
             <HelpCenterSection
               adminWhatsappDisplay={adminWhatsappDisplay}
+              config={effectiveConfig}
               onOpenToolDetails={openToolDetails}
               onOpenSubscription={openSubscriptionModal}
+              competitionMode={competitionMode}
             />
 
-            <CommunitySection />
+            <CommunitySection config={effectiveConfig} competitionMode={competitionMode} />
 
-            <AdSlot
-              placement="footer_above"
-              view={activeView}
-              config={effectiveConfig}
-              serverOffsetMs={serverOffsetMs}
-              actions={adActions}
-            />
+            {!competitionMode && (
+              <AdSlot
+                placement="footer_above"
+                view={activeView}
+                config={effectiveConfig}
+                serverOffsetMs={serverOffsetMs}
+                actions={adActions}
+              />
+            )}
           </>
         )}
       </main>
 
-      <ContactFooter
-        onOpenQuran={openQuranModal}
-        onOpenDemo={openToolDetails}
-        onOpenReviews={openReviewsPage}
-        onOpenHelp={scrollToHelp}
-        onOpenSubscription={openSubscriptionModal}
-        onOpenAdmin={openAdminView}
-      />
+      {activeView !== 'idris' && (
+        <ContactFooter
+          config={effectiveConfig}
+          onOpenQuran={openQuranModal}
+          onOpenDemo={openToolDetails}
+          onOpenReviews={openReviewsPage}
+          onOpenHelp={scrollToHelp}
+          onOpenSubscription={openSubscriptionModal}
+          onOpenAdmin={openAdminView}
+          canAccessAdmin={Boolean(
+            user?.email?.toLowerCase() === OWNER_ADMIN_EMAIL &&
+              user?.role === 'admin' &&
+              user?.isOwnerAdmin === true
+          )}
+          competitionMode={competitionMode}
+        />
+      )}
 
       {activeView !== 'admin' && (
         <NotificationPrompt notificationsEnabled={effectiveConfig?.notificationsEnabled ?? true} />
       )}
 
-      <CopyAdBanner
-        isVisible={showCopyAd}
-        onClose={handleCloseTimedLibraryAd}
-        adConfig={effectiveConfig?.libraryAd}
-        fullAdUnit={libraryPopupUnit}
-        config={effectiveConfig}
-        onLearnMore={openToolDetails}
-        onOpenSubscription={openSubscriptionModal}
-        actions={adActions}
-        forceTemplateMode={isPreviewRichAd ? 'rich_crovo' : undefined}
-      />
+      {activeView !== 'admin' && (
+        <BreakingNewsAlert items={activeValidNews} onOpenNewsPage={() => navigateToView('news')} />
+      )}
 
-      <AdOverlayManager
-        config={effectiveConfig}
-        activeView={activeView}
-        serverOffsetMs={serverOffsetMs}
-        hasBlockingModalOpen={hasBlockingModalOpen}
-        actions={adActions}
-      />
+      {!competitionMode && (
+        <>
+          <CopyAdBanner
+            isVisible={showCopyAd}
+            onClose={handleCloseTimedLibraryAd}
+            adConfig={effectiveConfig?.libraryAd}
+            fullAdUnit={libraryPopupUnit}
+            config={effectiveConfig}
+            onLearnMore={openToolDetails}
+            onOpenSubscription={openSubscriptionModal}
+            actions={adActions}
+            forceTemplateMode={isPreviewRichAd ? 'rich_crovo' : undefined}
+          />
+
+          <AdOverlayManager
+            config={effectiveConfig}
+            activeView={
+              activeView === 'news' || activeView === 'tools' || activeView === 'idris'
+                ? 'library'
+                : activeView
+            }
+            serverOffsetMs={serverOffsetMs}
+            hasBlockingModalOpen={hasBlockingModalOpen}
+            actions={adActions}
+          />
+        </>
+      )}
 
       <AuthModal />
-      <FirstVisitWelcomeModal onVisibilityChange={setIsWelcomeModalOpen} />
-      <TelegramInviteModal />
+      <FirstVisitWelcomeModal
+        onVisibilityChange={setIsWelcomeModalOpen}
+        competitionMode={competitionMode}
+      />
+      <TelegramInviteModal competitionMode={competitionMode} />
 
-      {returnReviewState && activeView !== 'admin' && !isSubModalOpen && !isQuranModalOpen && (
+      {!competitionMode && returnReviewState && activeView !== 'admin' && !isSubModalOpen && !isQuranModalOpen && (
         <LazyErrorBoundary>
           <Suspense fallback={null}>
             <ReturnReviewPrompt
@@ -874,7 +1134,7 @@ function AppContent() {
         </LazyErrorBoundary>
       )}
 
-      {isSubModalOpen && (
+      {!competitionMode && isSubModalOpen && (
         <LazyErrorBoundary>
           <Suspense fallback={null}>
             <SubscriptionModal

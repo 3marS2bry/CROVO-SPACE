@@ -10,7 +10,7 @@ import {
   sanitizeAdMediaUrl,
 } from '../../utils/adSystem';
 import { formatCountdownParts } from '../../utils/rules';
-import type { PublicConfig } from '../../utils/api';
+import { api, type PublicConfig } from '../../utils/api';
 import { AdIcon } from './AdIcon';
 
 export interface AdActionHandlers {
@@ -55,6 +55,14 @@ function useViewportIsMobile(forceMobile?: boolean): boolean {
   return isMobile;
 }
 
+export function isExternalAdLink(rawLink: string): string | null {
+  const link = sanitizeAdLinkUrl(rawLink, '');
+  if (link.startsWith('http://') || link.startsWith('https://')) {
+    return link;
+  }
+  return null;
+}
+
 export function triggerAdCtaLink(
   rawLink: string,
   actions: AdActionHandlers,
@@ -87,14 +95,12 @@ export function triggerAdCtaLink(
     actions.onOpenAuth?.();
     return;
   }
-  if (link.startsWith('http://') || link.startsWith('https://')) {
-    window.open(link, '_blank', 'noopener,noreferrer');
-    return;
-  }
   if (link.startsWith('/')) {
     window.location.href = link;
   }
 }
+
+const trackedAdImpressionIds = new Set<string>();
 
 export const AdUnitRenderer: React.FC<AdUnitRendererProps> = ({
   ad,
@@ -108,6 +114,13 @@ export const AdUnitRenderer: React.FC<AdUnitRendererProps> = ({
 }) => {
   const isMobile = useViewportIsMobile(forceMobile);
   const [nowMs, setNowMs] = useState<number>(() => Date.now() + serverOffsetMs);
+
+  useEffect(() => {
+    if (isPreview || config?.competitionMode || !ad.id) return;
+    if (trackedAdImpressionIds.has(ad.id)) return;
+    trackedAdImpressionIds.add(ad.id);
+    void api.trackAdEvent(ad.id, 'impression').catch(() => {});
+  }, [ad.id, isPreview, config?.competitionMode]);
 
   useEffect(() => {
     if (!ad.content.showCountdown) return;
@@ -366,8 +379,15 @@ export const AdUnitRenderer: React.FC<AdUnitRendererProps> = ({
           </div>
         );
 
-      case 'cta':
+      case 'cta': {
         if (!ctaText && !secondaryCtaText) return null;
+        const primaryExtUrl = isExternalAdLink(content.ctaLink);
+        const secondaryExtUrl = isExternalAdLink(content.secondaryCtaLink || '#tool');
+        const trackClick = () => {
+          if (!isPreview && !config?.competitionMode && ad.id) {
+            void api.trackAdEvent(ad.id, 'click').catch(() => {});
+          }
+        };
         return (
           <div
             key="cta"
@@ -375,40 +395,77 @@ export const AdUnitRenderer: React.FC<AdUnitRendererProps> = ({
               content.textAlign === 'center' ? 'justify-center' : ''
             }`}
           >
-            {ctaText && (
-              <button
-                type="button"
-                onClick={() =>
-                  triggerAdCtaLink(
-                    content.ctaLink,
-                    actions,
-                    mode === 'modal' || mode === 'interstitial' ? onClose : undefined
-                  )
-                }
-                className="px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-black font-ios shadow-md hover:brightness-105 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer"
-                style={{
-                  backgroundColor: design.ctaBgColor,
-                  color: design.ctaTextColor,
-                }}
-              >
-                <span>{ctaText}</span>
-                <ArrowLeft className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {secondaryCtaText && (
-              <button
-                type="button"
-                onClick={() =>
-                  triggerAdCtaLink(content.secondaryCtaLink || '#tool', actions, onClose)
-                }
-                className="px-3.5 py-2 rounded-2xl text-xs font-bold font-ios bg-white/20 hover:bg-white/30 border border-white/30 transition-all cursor-pointer"
-                style={{ color: design.textColor }}
-              >
-                {secondaryCtaText}
-              </button>
-            )}
+            {ctaText &&
+              (primaryExtUrl ? (
+                <a
+                  href={primaryExtUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    trackClick();
+                    if (mode === 'modal' || mode === 'interstitial') onClose?.();
+                  }}
+                  className="px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-black font-ios shadow-md hover:brightness-105 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer"
+                  style={{
+                    backgroundColor: design.ctaBgColor,
+                    color: design.ctaTextColor,
+                  }}
+                >
+                  <span>{ctaText}</span>
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    trackClick();
+                    triggerAdCtaLink(
+                      content.ctaLink,
+                      actions,
+                      mode === 'modal' || mode === 'interstitial' ? onClose : undefined
+                    );
+                  }}
+                  className="px-4 py-2.5 rounded-2xl text-xs sm:text-sm font-black font-ios shadow-md hover:brightness-105 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer"
+                  style={{
+                    backgroundColor: design.ctaBgColor,
+                    color: design.ctaTextColor,
+                  }}
+                >
+                  <span>{ctaText}</span>
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+              ))}
+            {secondaryCtaText &&
+              (secondaryExtUrl ? (
+                <a
+                  href={secondaryExtUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    trackClick();
+                    onClose?.();
+                  }}
+                  className="px-3.5 py-2 rounded-2xl text-xs font-bold font-ios bg-white/20 hover:bg-white/30 border border-white/30 transition-all cursor-pointer"
+                  style={{ color: design.textColor }}
+                >
+                  {secondaryCtaText}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    trackClick();
+                    triggerAdCtaLink(content.secondaryCtaLink || '#tool', actions, onClose);
+                  }}
+                  className="px-3.5 py-2 rounded-2xl text-xs font-bold font-ios bg-white/20 hover:bg-white/30 border border-white/30 transition-all cursor-pointer"
+                  style={{ color: design.textColor }}
+                >
+                  {secondaryCtaText}
+                </button>
+              ))}
           </div>
         );
+      }
 
       default:
         return null;

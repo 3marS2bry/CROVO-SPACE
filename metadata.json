@@ -1,6 +1,6 @@
 {
   "name": "Fel3osh",
-  "description": "A sleek, interactive student solution library featuring seamless animations and integrated promotional tools for your academic assistant tool.",
+  "description": "منصة CROVO SPACE التعليمية — مكتبة منظمة لأسئلة وحلول البرمجة Java و Python والثقافة المالية لطلاب البكالوريا المصرية.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

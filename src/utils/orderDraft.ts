@@ -1,4 +1,9 @@
 import type { AcademicGrade } from '../types';
+import {
+  buildTelegramChatUrl,
+  OFFICIAL_WHATSAPP_DIGITS,
+  sanitizeWhatsappDigits,
+} from '../config/contact.ts';
 
 export const SUBSCRIPTION_DRAFT_KEY = 'crovo_subscription_draft_v1';
 export const POST_WHATSAPP_REVIEW_KEY = 'crovo_post_whatsapp_review_v1';
@@ -221,16 +226,13 @@ export function isEligibleForReturnReviewPrompt(
 }
 
 export function sanitizeWhatsappNumber(raw: string | undefined | null): string {
-  const digits = String(raw || '201550324450').replace(/\D/g, '');
-  if (digits.startsWith('0') && digits.length === 11) {
-    return `2${digits}`;
-  }
-  return digits.length >= 8 ? digits : '201550324450';
+  return sanitizeWhatsappDigits(raw, OFFICIAL_WHATSAPP_DIGITS);
 }
 
 export function buildSubscriptionMessageUrl(params: {
   channel: 'whatsapp' | 'telegram';
   whatsappNumber: string;
+  telegramContactUrl?: string;
   orderCode: string;
   fullName: string;
   grade: AcademicGrade;
@@ -246,7 +248,6 @@ export function buildSubscriptionMessageUrl(params: {
 }): string {
   const gradeLabel = params.grade === 'bac1' ? 'أولى بكالوريا' : 'تانية بكالوريا';
   const sectionText = params.sectionDetails || 'المنصة كاملة';
-  const passText = params.platformPassword && params.platformPassword.trim() ? params.platformPassword.trim() : 'غير مسجلة';
   const oldPriceText = `${params.oldPrice}`;
   const finalPriceText = `${params.finalPrice}`;
 
@@ -265,7 +266,7 @@ export function buildSubscriptionMessageUrl(params: {
     ``,
     `✦ بيانات المنصة`,
     `• اليوزر: \`${params.platformUsername.trim()}\``,
-    `• الباسورد: \`${passText}\``,
+    `• حالة الحساب: \`مؤمن ومشفر لدى الإدارة\`\``,
     ``,
     `✦ تفاصيل الطلب`,
     `• قبل الخصم: \`${oldPriceText}\` ج`,
@@ -284,7 +285,7 @@ export function buildSubscriptionMessageUrl(params: {
 
   const text = messageLines.join('\n');
   if (params.channel === 'telegram') {
-    return `https://t.me/omarsaabry?text=${encodeURIComponent(text)}`;
+    return buildTelegramChatUrl(params.telegramContactUrl, text);
   } else {
     const waNum = sanitizeWhatsappNumber(params.whatsappNumber);
     return `https://wa.me/${waNum}?text=${encodeURIComponent(text)}`;
@@ -293,6 +294,7 @@ export function buildSubscriptionMessageUrl(params: {
 
 export function buildSubscriptionWhatsappUrl(params: {
   whatsappNumber: string;
+  telegramContactUrl?: string;
   orderCode: string;
   fullName: string;
   grade: AcademicGrade;

@@ -30,7 +30,8 @@ export async function checkRateLimit(
   action: string,
   actorKey: string,
   maxRequests: number,
-  windowSeconds: number
+  windowSeconds: number,
+  options?: { useKv?: boolean }
 ): Promise<RateLimitResult> {
   const safeWindowSec = Math.max(60, Math.floor(windowSeconds));
   const nowMs = Date.now();
@@ -39,7 +40,7 @@ export async function checkRateLimit(
   const resetAt = (bucket + 1) * safeWindowSec * 1000;
   const key = `rl:${action}:${actorKey}:${bucket}`;
 
-  const kv = env.RATE_LIMIT_KV;
+  const kv = options?.useKv !== false ? env.RATE_LIMIT_KV : undefined;
   if (kv) {
     try {
       const existingRaw = await kv.get(key, { type: 'text' });

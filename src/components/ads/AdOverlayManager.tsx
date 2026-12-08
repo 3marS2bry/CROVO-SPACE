@@ -11,7 +11,7 @@ import { type AdActionHandlers, AdUnitRenderer } from './AdUnitRenderer';
 
 interface AdOverlayManagerProps {
   config: PublicConfig | null;
-  activeView: 'library' | 'toolDetails' | 'reviews' | 'admin';
+  activeView: 'library' | 'toolDetails' | 'reviews' | 'books' | 'admin';
   serverOffsetMs: number;
   hasBlockingModalOpen: boolean;
   actions: AdActionHandlers;

@@ -2,7 +2,25 @@ name = "crovo-space"
 pages_build_output_dir = "dist"
 compatibility_date = "2026-01-01"
 
-# Free Cloudflare KV namespace for distributed rate limiting & order idempotency
+# Primary Relational Database: Cloudflare D1 (SQLite)
+# Setup commands:
+# 1. npx wrangler d1 create crovo-space-db
+# 2. Copy the generated database_id into database_id below
+# 3. npx wrangler d1 migrations apply crovo-space-db --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "crovo-space-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Object Storage for PDFs, Book Covers, Comment Screenshots & Ad Images: Cloudflare R2
+# Setup command:
+# npx wrangler r2 bucket create crovo-space-media
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "crovo-space-media"
+
+# Ephemeral KV namespace for distributed rate limiting & order idempotency ONLY
 # Run: npx wrangler kv namespace create RATE_LIMIT_KV
 # Then replace the id below before deploying to Cloudflare Pages:
 [[kv_namespaces]]

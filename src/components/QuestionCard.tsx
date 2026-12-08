@@ -1,24 +1,32 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   Flag,
+  Info,
   SendHorizonal,
   Sparkles,
 } from 'lucide-react';
 import { AcademicGrade, QuestionItem, SectionType } from '../types';
 import { api, ApiError } from '../utils/api';
 import { getFirebaseUid, saveQuestionReportCloud } from '../utils/cloudStore';
+import { getItemKindMeta } from '../utils/sharedCurriculumView';
+import type { IdrisContextPayload } from './IdrisTutorModal';
+import { AiStickerBadge, IdrisAvatar } from './IdrisBrandMark';
 import confetti from 'canvas-confetti';
 
 interface QuestionCardProps {
   question: QuestionItem;
   index: number;
+  displayNumber?: number;
   chapterIndex: number;
   chapterNum: number;
+  levelName?: string;
+  lessonTitle?: string;
   grade: AcademicGrade;
   section: SectionType;
   questionKey: string;
@@ -28,12 +36,16 @@ interface QuestionCardProps {
   onComplete?: () => void;
   onCompleteKey?: (questionKey: string) => void;
   onCopyRecorded?: (questionKey: string, title: string, chapterNum: number, qIndex: number) => void;
+  onAskIdris?: (ctx: IdrisContextPayload) => void;
 }
 
 const QuestionCardComponent: React.FC<QuestionCardProps> = ({
   question,
   index,
+  displayNumber,
   chapterNum,
+  levelName,
+  lessonTitle,
   grade,
   section,
   questionKey,
@@ -43,6 +55,7 @@ const QuestionCardComponent: React.FC<QuestionCardProps> = ({
   onComplete,
   onCompleteKey,
   onCopyRecorded,
+  onAskIdris,
 }) => {
   // Answers are shown by default to keep copying immediate
   const [isOpen, setIsOpen] = useState(true);
@@ -180,6 +193,9 @@ const QuestionCardComponent: React.FC<QuestionCardProps> = ({
   const isHtml = question.a.includes('<') && question.a.includes('>');
   const isCss = question.a.includes('{') && question.a.includes('color:');
   const langTag = question.code ? (isHtml ? 'HTML' : isCss ? 'CSS' : 'CODE') : 'TEXT';
+  const kindMeta = question.itemKind ? getItemKindMeta(question.itemKind) : null;
+  const promptHeadline = question.prompt ? question.prompt.split('\n')[0].trim() : '';
+  const shownNumber = displayNumber ?? index + 1;
 
   return (
     <div
@@ -198,20 +214,36 @@ const QuestionCardComponent: React.FC<QuestionCardProps> = ({
             data-testid={`question-number-${questionKey}`}
             className={`w-7 h-7 sm:w-8 sm:h-8 rounded-xl flex items-center justify-center text-xs font-bold font-mono shrink-0 transition-colors mt-0.5 sm:mt-0 ${
               isCompleted
-                ? 'bg-gradient-to-br from-indigo-600 to-purple-600 text-white shadow-sm'
+                ? 'clay-apple-blue text-white'
                 : 'clay-inset text-indigo-700'
             }`}
           >
-            {index + 1}
+            {shownNumber}
           </div>
-          <div className="min-w-0 flex-1">
-            {chapterBadge && (
-              <span className="inline-block text-[10px] font-bold text-indigo-600 font-decorative mb-0.5">
-                {chapterBadge}
-              </span>
+          <div className="min-w-0 flex-1 space-y-0.5">
+            {(chapterBadge || kindMeta || promptHeadline) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {chapterBadge && (
+                  <span className="inline-block text-[10px] font-bold text-indigo-600 font-decorative">
+                    {chapterBadge}
+                  </span>
+                )}
+                {kindMeta && (
+                  <span
+                    className={`inline-block text-[10px] font-bold font-decorative px-2 py-0.5 rounded-lg ${kindMeta.badgeClass}`}
+                  >
+                    {kindMeta.label}
+                  </span>
+                )}
+                {promptHeadline && (
+                  <span className="text-[10px] font-bold text-slate-500 font-ios">
+                    {question.q}
+                  </span>
+                )}
+              </div>
             )}
             <h3 className="text-xs sm:text-sm font-bold font-ios text-slate-800 whitespace-normal leading-snug">
-              {question.q}
+              {promptHeadline || question.q}
             </h3>
           </div>
         </div>
@@ -238,33 +270,72 @@ const QuestionCardComponent: React.FC<QuestionCardProps> = ({
             </div>
           </div>
 
-          {/* Quick Copy Button */}
-          <button
-            type="button"
-            data-testid={`copy-btn-${questionKey}`}
-            onClick={handleCopy}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shadow-sm font-ios ${
-              copied ? 'bg-indigo-600 text-white' : 'clay-apple-blue text-white'
-            }`}
-          >
-            {copied ? (
-              <>
-                <Check className="w-3.5 h-3.5" />
-                <span>تم النسخ</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5" />
-                <span>نسخ الحل 📋</span>
-              </>
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {onAskIdris && (
+              <button
+                type="button"
+                data-testid={`ask-idris-btn-${questionKey}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAskIdris({
+                    levelNumber: chapterNum,
+                    levelName,
+                    lessonTitle: lessonTitle || question.q,
+                    questionText: question.prompt || question.q,
+                    correctAnswer: question.a,
+                    codeSnippet: question.code ? question.a : undefined,
+                    explanation: question.explanation,
+                  });
+                }}
+                title="اسأل إدريس عن هذا السؤال"
+                className="clay-purple-soft relative overflow-visible flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-xl text-xs font-bold font-ios cursor-pointer whitespace-nowrap min-h-[34px]"
+              >
+                <IdrisAvatar size="xs" />
+                <span>اسأل إدريس</span>
+                <AiStickerBadge size="xs" className="absolute -top-2 -left-2" />
+              </button>
             )}
-          </button>
+
+            {/* Quick Copy Button */}
+            <button
+              type="button"
+              data-testid={`copy-btn-${questionKey}`}
+              onClick={handleCopy}
+              className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all shadow-sm font-ios cursor-pointer whitespace-nowrap ${
+                copied ? 'bg-indigo-600 text-white' : 'clay-apple-blue text-white'
+              }`}
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span>تم النسخ</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>نسخ الحل</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Answer Body */}
       {isOpen && (
         <div className="mt-3 pt-3 border-t border-slate-200/70 space-y-2.5">
+          {question.prompt && (
+            <div className="clay-inset p-2.5 sm:p-3 rounded-xl space-y-1">
+              <div className="text-[10px] font-bold font-decorative text-slate-500 flex items-center gap-1">
+                <BookOpen className="w-3 h-3 text-indigo-500" />
+                <span>نص السؤال:</span>
+              </div>
+              <p className="text-xs text-slate-700 font-ios leading-relaxed whitespace-pre-line">
+                {question.prompt}
+              </p>
+            </div>
+          )}
+
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold font-decorative text-slate-500 flex items-center gap-1">
               <Sparkles className="w-3 h-3 text-amber-500" />
@@ -279,7 +350,7 @@ const QuestionCardComponent: React.FC<QuestionCardProps> = ({
           <div
             onClick={handleCopy}
             title="انقر لنسخ الإجابة فوراً"
-            className="cursor-pointer clay-inset p-3 sm:p-4 group hover:ring-2 hover:ring-indigo-400/40 transition-all rounded-2xl relative overflow-hidden"
+            className="cursor-pointer clay-green-answer p-3 sm:p-4 group relative overflow-hidden"
           >
             {question.code ? (
               <pre
@@ -294,6 +365,18 @@ const QuestionCardComponent: React.FC<QuestionCardProps> = ({
               </p>
             )}
           </div>
+
+          {question.explanation && (
+            <div className="p-2.5 sm:p-3 rounded-xl bg-amber-50/80 border border-amber-200/70 text-right space-y-1">
+              <div className="text-[10px] font-bold font-decorative text-amber-800 flex items-center gap-1">
+                <Info className="w-3 h-3 text-amber-600 shrink-0" />
+                <span>شرح وتوضيح:</span>
+              </div>
+              <p className="text-[11px] sm:text-xs text-slate-700 font-ios leading-relaxed whitespace-pre-line">
+                {question.explanation}
+              </p>
+            </div>
+          )}
 
           {/* Report Inaccurate Answer Bar */}
           <div className="flex items-center justify-between pt-0.5">

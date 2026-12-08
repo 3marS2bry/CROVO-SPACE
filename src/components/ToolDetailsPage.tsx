@@ -6,6 +6,9 @@ import { api, ApiError, notifyLikesUpdated, PublicConfig } from '../utils/api';
 import { useAuth } from '../context/AuthContext';
 import { getFirebaseUid, logCloudActivity, toggleToolLikeCloud } from '../utils/cloudStore';
 import { getCachedToolLikes, hasCompletedInitialBootstrap, setFastToolLikes, subscribeFastStore } from '../utils/fastStore';
+import { getPublishedCurriculumStats } from '../utils/curriculumStats';
+import { FULL_PLATFORM_PRICE } from '../config/prices';
+import { resolveTelegramChannelUrl } from '../config/contact';
 import confetti from 'canvas-confetti';
 
 interface ToolDetailsPageProps {
@@ -35,6 +38,7 @@ const ImageWithSkeleton: React.FC<{
         src={src}
         alt={alt}
         loading={loading}
+        decoding="async"
         onLoad={() => setIsLoaded(true)}
         className={`${className} transition-opacity duration-300 ${isLoaded ? 'opacity-100' : 'opacity-0'}`}
       />
@@ -210,7 +214,10 @@ export const ToolDetailsPage: React.FC<ToolDetailsPageProps> = ({
               بص يا مدير.. إحنا عارفين الحوار وما فيه؛
             </p>
             <p className="font-ios text-xs sm:text-base text-slate-700 leading-relaxed">
-              قدامك 87 فصل وأكتر من 600 سؤال وكود مطلوبين منك، يا إما تقعد تسحل نفسك ليل نهار نسخ ولصق وتدعك عينك وتضيع يومك كله..{' '}
+              {(() => {
+                const stats = getPublishedCurriculumStats();
+                return `قدامك ${stats.chaptersLabel} و${stats.questionsLabel} وكود مطلوبين منك، يا إما تقعد تسحل نفسك ليل نهار نسخ ولصق وتدعك عينك وتضيع يومك كله.. `;
+              })()}
               <span className="font-bold text-indigo-600">يا إما تشغل دماغك!</span>
             </p>
             <div className="pt-1">
@@ -355,7 +362,7 @@ export const ToolDetailsPage: React.FC<ToolDetailsPageProps> = ({
               </h3>
             </div>
             <p className="text-[11px] text-slate-600 font-ios leading-normal">
-              الأداة بتنفذ المهام بـ {config ? (config.offerActive ? config.qureoOfferPrice : config.qureoOldPrice) : 50}ج فقط بعد تأكيد الطلب، وبتساعدك تنهي الفصول بسرعة وانتظام (مع توفر Python قريباً للأداة).
+              الأداة بتنفذ المهام بـ {config ? (config.offerActive ? config.qureoOfferPrice : config.qureoOldPrice) : FULL_PLATFORM_PRICE}ج فقط بعد تأكيد الطلب، وبتساعدك تنهي الفصول بسرعة وانتظام (مع توفر Python قريباً للأداة).
             </p>
           </div>
         </div>
@@ -550,7 +557,7 @@ export const ToolDetailsPage: React.FC<ToolDetailsPageProps> = ({
           عايز تشترك وتريح جمجمتك؟
         </h2>
         <p className="text-xs sm:text-sm text-slate-600 font-ios max-w-xl mx-auto mb-4 leading-relaxed">
-          اضغط زر"عاوز اشترك يخوياااا" عشان تختار سنتك الدراسية والمنصات وتسجل طلبك في ثواني، أو تابع قناة الإثباتات والتحديثات على تليجرام: @CrovoSpace.
+          اضغط زر"عاوز اشترك يخوياااا" عشان تختار سنتك الدراسية والمنصات وتسجل طلبك في ثواني، أو تابع قناة الإثباتات والتحديثات على تليجرام: {resolveTelegramChannelUrl(config).replace(/^https?:\/\/t\.me\//i, '@')}.
         </p>
 
         <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">

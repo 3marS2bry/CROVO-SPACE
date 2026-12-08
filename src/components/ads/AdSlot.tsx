@@ -11,7 +11,7 @@ import { type AdActionHandlers, AdUnitRenderer } from './AdUnitRenderer';
 
 interface AdSlotProps {
   placement: AdPlacement;
-  view: 'library' | 'toolDetails' | 'reviews' | 'admin';
+  view: 'library' | 'toolDetails' | 'reviews' | 'books' | 'admin';
   config: PublicConfig | null;
   serverOffsetMs: number;
   actions: AdActionHandlers;

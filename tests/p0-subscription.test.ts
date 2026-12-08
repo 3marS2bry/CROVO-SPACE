@@ -345,7 +345,8 @@ test('orderDraft never persists platformPassword, derives deterministic orderCod
     assert.equal(rawStored.includes('platformPassword'), false);
     assert.equal(loadSubscriptionDraft()?.orderCode, sanitized.orderCode);
 
-    const waUrl = buildSubscriptionWhatsappUrl({
+    // Legacy payment wallet number must NEVER be routed as WhatsApp destination; falls back to +994402062827
+    const safeDefaultUrl = buildSubscriptionWhatsappUrl({
       whatsappNumber: '01550324450',
       orderCode: sanitized.orderCode,
       fullName: 'طالب تجريبي',
@@ -353,16 +354,35 @@ test('orderDraft never persists platformPassword, derives deterministic orderCod
       platformLabel: 'QUREO',
       platformUsername: 'student_user',
       platformPassword: 'SecretPassword123',
-      oldPrice: 100,
-      finalPrice: 50,
-      offerApplied: true,
+      oldPrice: 99,
+      finalPrice: 99,
+      offerApplied: false,
       paymentMethod: 'فودافون كاش',
       manualConfirmationNeeded: true,
     });
-    assert.ok(waUrl.startsWith('https://wa.me/201550324450?text='));
+    assert.ok(safeDefaultUrl.startsWith('https://wa.me/994402062827?text='));
+    assert.equal(safeDefaultUrl.includes('201550324450'), false);
+
+    // Non-wallet explicit WhatsApp number normalizes leading 0 -> 20
+    const waUrl = buildSubscriptionWhatsappUrl({
+      whatsappNumber: '01012345678',
+      orderCode: sanitized.orderCode,
+      fullName: 'طالب تجريبي',
+      grade: 'bac1',
+      platformLabel: 'QUREO',
+      platformUsername: 'student_user',
+      platformPassword: 'SecretPassword123',
+      oldPrice: 99,
+      finalPrice: 99,
+      offerApplied: false,
+      paymentMethod: 'فودافون كاش',
+      manualConfirmationNeeded: true,
+    });
+    assert.ok(waUrl.startsWith('https://wa.me/201012345678?text='));
     const decodedText = decodeURIComponent(waUrl.split('text=')[1]);
     assert.ok(decodedText.includes(sanitized.orderCode));
     assert.ok(decodedText.includes('التأكيد اليدوي'));
+    assert.equal(decodedText.includes('SecretPassword123'), false);
 
     const reviewState: PostWhatsAppReviewState = {
       lastOrderCode: sanitized.orderCode,

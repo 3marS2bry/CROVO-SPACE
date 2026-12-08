@@ -1,10 +1,13 @@
 import React, { useEffect } from 'react';
 import { BadgeCheck, ExternalLink, ShieldCheck, X } from 'lucide-react';
 import { TelegramIcon } from './SocialIcons';
-import { CROVO_TELEGRAM_URL, useTelegramModal } from '../context/TelegramModalContext';
+import { useTelegramModal } from '../context/TelegramModalContext';
 
-export const TelegramInviteModal: React.FC = () => {
-  const { isOpen, closeTelegramModal } = useTelegramModal();
+export const TelegramInviteModal: React.FC<{ competitionMode?: boolean }> = ({
+  competitionMode = false,
+}) => {
+  const { isOpen, closeTelegramModal, telegramChannelUrl } = useTelegramModal();
+  const telegramHandle = telegramChannelUrl.replace(/^https?:\/\/t\.me\//i, '@');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -68,19 +71,32 @@ export const TelegramInviteModal: React.FC = () => {
         {/* Description & Proofs Frame */}
         <div className="p-3.5 rounded-2xl clay-inset bg-sky-50/40 border border-sky-200/60 space-y-2">
           <p className="text-xs sm:text-sm text-slate-700 font-ios leading-relaxed">
-            تابع قناة الإثباتات والتحديثات الرسمية لـ{' '}
-            <span className="font-bold text-slate-900">CROVO SPACE</span> لمشاهدة نتائج تقفيل الامتحانات، إثباتات التعاملات، آراء الطلاب الحقيقية، وآخر التحديثات والعروض أولاً بأول.
+            {competitionMode ? (
+              <>
+                تابع القناة التعليمية الرسمية لـ{' '}
+                <span className="font-bold text-slate-900">CROVO SPACE</span> لمتابعة الملخصات والكتب الدراسية الجديدة وتنبيهات المنهج أولاً بأول.
+              </>
+            ) : (
+              <>
+                تابع قناة الإثباتات والتحديثات الرسمية لـ{' '}
+                <span className="font-bold text-slate-900">CROVO SPACE</span> لمشاهدة نتائج تقفيل الامتحانات، إثباتات التعاملات، آراء الطلاب الحقيقية، وآخر التحديثات والعروض أولاً بأول.
+              </>
+            )}
           </p>
           <div className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-800/90 font-ios">
             <ShieldCheck className="w-3.5 h-3.5 text-sky-600 shrink-0" />
-            <span>شارة ثقة خاصة بقناة الإثباتات الرسمية لـ CROVO SPACE (@CrovoSpace)</span>
+            <span>
+              {competitionMode
+                ? `القناة التعليمية المعتمدة لـ CROVO SPACE (${telegramHandle})`
+                : `شارة ثقة خاصة بقناة الإثباتات الرسمية لـ CROVO SPACE (${telegramHandle})`}
+            </span>
           </div>
         </div>
 
         {/* Actions */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-1">
           <a
-            href={CROVO_TELEGRAM_URL}
+            href={telegramChannelUrl}
             target="_blank"
             rel="noopener noreferrer"
             data-testid="telegram-modal-subscribe-link"

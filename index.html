@@ -3,6 +3,36 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+    <script>
+      (function () {
+        if (typeof window === 'undefined') return;
+        try {
+          var desc = Object.getOwnPropertyDescriptor(window, 'fetch');
+          var baseFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : window.fetch;
+          var overrideFetch = null;
+          if (!desc || (desc.configurable && (!desc.writable || !desc.set))) {
+            Object.defineProperty(window, 'fetch', {
+              get: function () { return overrideFetch || baseFetch; },
+              set: function (fn) { if (typeof fn === 'function') overrideFetch = fn; },
+              configurable: true,
+              enumerable: true
+            });
+          }
+        } catch (_) {}
+        window.addEventListener('error', function (e) {
+          var src = typeof e.filename === 'string' ? e.filename : '';
+          var stk = e.error && typeof e.error.stack === 'string' ? e.error.stack : '';
+          if (
+            src.indexOf('chrome-extension://') === 0 ||
+            src.indexOf('moz-extension://') === 0 ||
+            stk.indexOf('chrome-extension://') !== -1 ||
+            stk.indexOf('moz-extension://') !== -1
+          ) {
+            e.preventDefault();
+          }
+        }, true);
+      })();
+    </script>
     <title>CROVO SPACE | حل منصة QUREO والبرمجة والثقافة المالية</title>
     <meta
       name="description"
@@ -69,10 +99,11 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@400;700&family=Amiri:ital,wght@0,400;0,700;1,400&family=Cairo:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
     <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/ios15-bold.woff2" crossorigin />
     <style>
       @font-face {
         font-family: 'iOS15Arabic';
-        src: url('/fonts/ios15-bold.ttf') format('truetype');
+        src: url('/fonts/ios15-bold.woff2') format('woff2'), url('/fonts/ios15-bold.ttf') format('truetype');
         font-weight: normal;
         font-style: normal;
         font-display: swap;
@@ -123,7 +154,7 @@
           "sameAs": [
             "https://t.me/CrovoSpace",
             "https://t.me/omarsaabry",
-            "https://wa.me/201550324450"
+            "https://wa.me/994402062827"
           ]
         },
         {

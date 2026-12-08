@@ -1,6 +1,7 @@
 import type { Chapter, ToolVideo, ToolScreenshot, StudentQuote } from '../types/index.ts';
+import { enrichSharedJavaChapters } from './qureoJavaSharedAr.ts';
 
-export const chaptersJs: Chapter[] = [
+const baseChaptersJs: Chapter[] = [
   {
     "num": 1,
     "qs": [
@@ -1917,6 +1918,8 @@ export const chaptersJs: Chapter[] = [
     ]
   }
 ];
+
+export const chaptersJs: Chapter[] = enrichSharedJavaChapters(baseChaptersJs);
 
 export const chaptersPy: Chapter[] = [
   {

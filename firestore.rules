@@ -85,7 +85,9 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'authorUid', 'authorName', 'grade', 'rating', 'content',
           'avatarDataUrl', 'attachmentBeforeDataUrl', 'attachmentAfterDataUrl',
-          'isVerified', 'status', 'orderCode', 'source', 'likesCount', 'reportsCount', 'createdAt', 'updatedAt'
+          'isVerified', 'status', 'orderCode', 'source', 'likesCount', 'reportsCount',
+          'targetType', 'targetGrade', 'targetSection', 'chapterNum', 'lessonOrder', 'lessonTitle', 'questionKey',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.id) && data.id.size() >= 4 && data.id.size() <= 80
         && isValidId(data.authorUid) && data.authorUid.size() >= 4 && data.authorUid.size() <= 128
@@ -102,6 +104,13 @@ service cloud.firestore {
         && (!('source' in data) || data.source in ['standard', 'post_whatsapp'])
         && data.likesCount is int && data.likesCount >= 0
         && data.reportsCount is int && data.reportsCount >= 0
+        && (!('targetType' in data) || data.targetType in ['general', 'lesson'])
+        && (!('targetGrade' in data) || data.targetGrade in ['bac1', 'bac2'])
+        && (!('targetSection' in data) || data.targetSection in ['js', 'py', 'fin'])
+        && (!('chapterNum' in data) || (data.chapterNum is int && data.chapterNum >= 1 && data.chapterNum <= 200))
+        && (!('lessonOrder' in data) || (data.lessonOrder is int && data.lessonOrder >= 1 && data.lessonOrder <= 100))
+        && (!('lessonTitle' in data) || (data.lessonTitle is string && data.lessonTitle.size() <= 160))
+        && (!('questionKey' in data) || (data.questionKey is string && data.questionKey.size() <= 128))
         && data.createdAt is timestamp
         && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
@@ -157,8 +166,10 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'qureoOldPrice', 'qureoOfferPrice', 'finOldPrice', 'finOfferPrice',
           'bundleOldPrice', 'bundleOfferPrice', 'offerDurationHours', 'offerEndsAt',
-          'afterOfferMode', 'ordersEnabled', 'pollClosed', 'whatsappNumber',
-          'adminWhatsappDisplay', 'offerText', 'notificationsEnabled',
+          'afterOfferMode', 'ordersEnabled', 'pollClosed', 'competitionMode', 'whatsappNumber',
+          'adminWhatsappDisplay', 'paymentWalletNumber', 'backupWhatsappNumber',
+          'backupWhatsappEnabled', 'telegramChannelUrl', 'telegramContactUrl', 'telegramGroupUrl',
+          'offerText', 'notificationsEnabled',
           'notificationsIntervalDays', 'heroPromo', 'promoBanner', 'libraryAd',
           'ads', 'toolServices', 'toolVideos', 'trackingStartedAt', 'updatedAt'
         ])
@@ -174,8 +185,15 @@ service cloud.firestore {
         && (!('afterOfferMode' in data) || data.afterOfferMode in ['regular_price', 'extended_offer'])
         && (!('ordersEnabled' in data) || data.ordersEnabled is bool)
         && (!('pollClosed' in data) || data.pollClosed is bool)
+        && (!('competitionMode' in data) || data.competitionMode is bool)
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 6 && data.whatsappNumber.size() <= 24
         && (!('adminWhatsappDisplay' in data) || (data.adminWhatsappDisplay is string && data.adminWhatsappDisplay.size() >= 6 && data.adminWhatsappDisplay.size() <= 24))
+        && (!('paymentWalletNumber' in data) || (data.paymentWalletNumber is string && data.paymentWalletNumber.size() >= 6 && data.paymentWalletNumber.size() <= 24))
+        && (!('backupWhatsappNumber' in data) || (data.backupWhatsappNumber is string && data.backupWhatsappNumber.size() <= 24))
+        && (!('backupWhatsappEnabled' in data) || data.backupWhatsappEnabled is bool)
+        && (!('telegramChannelUrl' in data) || (data.telegramChannelUrl is string && data.telegramChannelUrl.size() <= 200))
+        && (!('telegramContactUrl' in data) || (data.telegramContactUrl is string && data.telegramContactUrl.size() <= 200))
+        && (!('telegramGroupUrl' in data) || (data.telegramGroupUrl is string && data.telegramGroupUrl.size() <= 200))
         && (!('offerText' in data) || (data.offerText is string && data.offerText.size() <= 400))
         && data.notificationsEnabled is bool
         && data.notificationsIntervalDays is int && data.notificationsIntervalDays >= 1 && data.notificationsIntervalDays <= 365
@@ -191,13 +209,14 @@ service cloud.firestore {
 
     function isValidPoll(data) {
       return data.keys().hasAll(['id', 'question', 'options', 'totalVotes', 'isOpen', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'slug', 'question', 'options', 'totalVotes', 'isOpen', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'slug', 'question', 'options', 'totalVotes', 'isOpen', 'allowMessage', 'startsAt', 'endsAt', 'createdAt', 'updatedAt'])
         && isValidId(data.id) && data.id.size() >= 2 && data.id.size() <= 80
         && (!('slug' in data) || (data.slug is string && data.slug.size() <= 80))
         && data.question is string && data.question.size() >= 3 && data.question.size() <= 240
         && data.options is list && data.options.size() >= 2 && data.options.size() <= 12
         && data.totalVotes is int && data.totalVotes >= 0
         && data.isOpen is bool
+        && (!('allowMessage' in data) || data.allowMessage is bool)
         && (!('startsAt' in data) || (data.startsAt is string && data.startsAt.size() <= 64))
         && (!('endsAt' in data) || (data.endsAt is string && data.endsAt.size() <= 64))
         && data.createdAt is timestamp
@@ -206,11 +225,55 @@ service cloud.firestore {
 
     function isValidPollVote(data) {
       return data.keys().hasAll(['pollId', 'userId', 'choice', 'createdAt'])
-        && data.keys().hasOnly(['pollId', 'userId', 'choice', 'createdAt'])
+        && data.keys().hasOnly(['pollId', 'userId', 'choice', 'message', 'createdAt'])
         && isValidId(data.pollId) && data.pollId.size() <= 80
         && isValidId(data.userId) && data.userId.size() <= 128
         && data.choice is string && data.choice.size() >= 1 && data.choice.size() <= 64
+        && (!('message' in data) || (data.message is string && data.message.size() <= 300))
         && data.createdAt is timestamp;
+    }
+
+    function isValidNewsItem(data) {
+      return data.keys().hasAll(['id', 'title', 'content', 'color', 'size', 'isUrgent', 'displaySeconds', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'content', 'color', 'size', 'isUrgent', 'displaySeconds', 'startsAt', 'endsAt', 'isActive', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() >= 2 && data.id.size() <= 80
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 180
+        && data.content is string && data.content.size() >= 2 && data.content.size() <= 2000
+        && data.color in ['indigo', 'sky', 'emerald', 'amber', 'rose', 'purple']
+        && data.size in ['sm', 'md', 'lg']
+        && data.isUrgent is bool
+        && data.displaySeconds is int && data.displaySeconds >= 0 && data.displaySeconds <= 600
+        && (!('startsAt' in data) || (data.startsAt is string && data.startsAt.size() <= 64))
+        && (!('endsAt' in data) || (data.endsAt is string && data.endsAt.size() <= 64))
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBookItem(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'description', 'grade', 'subject', 'pdfUrl',
+          'downloadsCount', 'isPublished', 'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'grade', 'subject', 'category',
+          'coverUrl', 'pdfUrl', 'fileSize', 'downloadsCount', 'isPublished',
+          'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id.size() >= 2 && data.id.size() <= 80
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 180
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 1200
+        && data.grade in ['bac1', 'bac2', 'all']
+        && data.subject in ['js', 'py', 'fin', 'general']
+        && (!('category' in data) || (data.category is string && data.category.size() <= 60))
+        && (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 220000))
+        && data.pdfUrl is string && data.pdfUrl.size() >= 1 && data.pdfUrl.size() <= 760000
+        && (!('fileSize' in data) || (data.fileSize is string && data.fileSize.size() <= 32))
+        && data.downloadsCount is int && data.downloadsCount >= 0
+        && data.isPublished is bool
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 9999
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidOrderRecord(data) {
@@ -761,11 +824,59 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && exists(/databases/$(database)/documents/polls/$(pollId))
           && get(/databases/$(database)/documents/polls/$(pollId)).data.isOpen == true
+          && (
+            !('message' in incoming()) ||
+            (
+              'allowMessage' in get(/databases/$(database)/documents/polls/$(pollId)).data &&
+              get(/databases/$(database)/documents/polls/$(pollId)).data.allowMessage == true
+            )
+          )
           && getAfter(/databases/$(database)/documents/polls/$(pollId)).data.totalVotes
              == get(/databases/$(database)/documents/polls/$(pollId)).data.totalVotes + 1;
         allow update: if false;
         allow delete: if isValidId(pollId) && isValidId(userId) && isAdmin();
       }
+    }
+
+    match /news/{newsId} {
+      allow get, list: if existing().isActive == true || isAdmin();
+      allow create: if isValidId(newsId)
+        && isAdmin()
+        && isValidNewsItem(incoming())
+        && incoming().id == newsId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(newsId)
+        && isAdmin()
+        && isValidNewsItem(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(newsId) && isAdmin();
+    }
+
+    match /books/{bookId} {
+      allow get, list: if existing().isPublished == true || isAdmin();
+      allow create: if isValidId(bookId)
+        && isAdmin()
+        && isValidBookItem(incoming())
+        && incoming().id == bookId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(bookId)
+        && isValidBookItem(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().isPublished == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['downloadsCount', 'updatedAt'])
+            && incoming().downloadsCount == existing().downloadsCount + 1
+          )
+        );
+      allow delete: if isValidId(bookId) && isAdmin();
     }
 
     match /orders/{orderId} {

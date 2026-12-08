@@ -11,6 +11,7 @@ import {
 import {
   clearPublicReadCache,
   handleApiRequest,
+  resetAnalyticsBuffersForTest,
   resetFirestoreQuotaCooldown,
   setAllowQuotaCooldownInMock,
 } from '../functions/_lib/router.ts';
@@ -131,7 +132,7 @@ function installMockFirestoreFetch(): MockFirestoreHarness {
         const parentRel = tail.slice(0, -':runQuery'.length).replace(/^\/+/, '');
         const body = JSON.parse(String(init?.body || '{}')) as {
           structuredQuery?: {
-            from?: Array<{ collectionId?: string }>;
+            from?: Array<{ collectionId?: string; allDescendants?: boolean }>;
             where?: {
               fieldFilter?: { field?: { fieldPath?: string }; op?: string; value?: firestoreRest.FirestoreRawValue };
               compositeFilter?: {
@@ -140,13 +141,17 @@ function installMockFirestoreFetch(): MockFirestoreHarness {
                 }>;
               };
             };
+            orderBy?: Array<{ field?: { fieldPath?: string }; direction?: 'ASCENDING' | 'DESCENDING' }>;
             startAt?: { values?: Array<{ referenceValue?: string }> };
             limit?: number;
           };
         };
         const sq = body.structuredQuery || {};
         const colId = sq.from?.[0]?.collectionId || '';
+        const allDescendants = sq.from?.[0]?.allDescendants === true;
         const colPrefix = parentRel ? `${parentRel}/${colId}/` : `${colId}/`;
+        const escapedColId = colId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const colGroupRe = new RegExp(`(?:^|/)${escapedColId}/[^/]+$`);
 
         const activeFilters: Array<{ fieldPath: string; value: unknown }> = [];
         if (sq.where?.fieldFilter?.field?.fieldPath) {
@@ -166,13 +171,33 @@ function installMockFirestoreFetch(): MockFirestoreHarness {
 
         let matchedEntries = Array.from(docs.entries())
           .filter(([k, fields]) => {
-            if (!k.startsWith(colPrefix) || k.slice(colPrefix.length).includes('/')) return false;
+            if (allDescendants) {
+              if (parentRel && !k.startsWith(`${parentRel}/`)) return false;
+              if (!colGroupRe.test(k)) return false;
+            } else {
+              if (!k.startsWith(colPrefix) || k.slice(colPrefix.length).includes('/')) return false;
+            }
             return activeFilters.every((f) => {
               const docVal = firestoreRest.decodeFirestoreValue(fields[f.fieldPath]);
               return docVal === f.value;
             });
           })
-          .sort(([a], [b]) => a.localeCompare(b));
+          .sort(([aKey, aFields], [bKey, bFields]) => {
+            for (const ord of sq.orderBy || []) {
+              const fp = ord.field?.fieldPath;
+              if (!fp) continue;
+              const va = firestoreRest.decodeFirestoreValue(aFields[fp]);
+              const vb = firestoreRest.decodeFirestoreValue(bFields[fp]);
+              const cmp =
+                typeof va === 'number' && typeof vb === 'number'
+                  ? va - vb
+                  : String(va ?? '').localeCompare(String(vb ?? ''));
+              if (cmp !== 0) {
+                return ord.direction === 'DESCENDING' ? -cmp : cmp;
+              }
+            }
+            return aKey.localeCompare(bKey);
+          });
 
         const cursorRef = sq.startAt?.values?.[0]?.referenceValue;
         if (cursorRef) {
@@ -475,7 +500,7 @@ test('Edge Router (Firebase Firestore backend) enforces security, pricing, outag
     const cfgRes = await callApi('/api/config');
     assert.equal(cfgRes.status, 200);
     const cfgJson = await cfgRes.json();
-    assert.equal(cfgJson.qureoOfferPrice, 50);
+    assert.equal(cfgJson.qureoOfferPrice, 99);
 
     harness.docs.set(
       'polls/poll_extend_offer',
@@ -519,7 +544,7 @@ test('Edge Router (Firebase Firestore backend) enforces security, pricing, outag
     assert.equal(bootRes.status, 200);
     assert.ok((bootRes.headers.get('cache-control') || '').includes('stale-while-revalidate'));
     const bootJson = await bootRes.json();
-    assert.equal(bootJson.config.qureoOfferPrice, 50);
+    assert.equal(bootJson.config.qureoOfferPrice, 99);
     assert.ok(Array.isArray(bootJson.library.chapters) && bootJson.library.chapters.length >= 42);
     assert.equal(bootJson.poll.totalVotes, 15);
     assert.equal(bootJson.questionStats.totalCopies, 7);
@@ -548,8 +573,8 @@ test('Edge Router (Firebase Firestore backend) enforces security, pricing, outag
     const ordRes = await callApi('/api/orders', { method: 'POST', body: JSON.stringify(orderPayload) });
     assert.equal(ordRes.status, 201);
     const ordJson = await ordRes.json();
-    assert.equal(ordJson.order.oldPrice, 100);
-    assert.equal(ordJson.order.finalPrice, 50);
+    assert.equal(ordJson.order.oldPrice, 99);
+    assert.equal(ordJson.order.finalPrice, 99);
     assert.equal('platformPassword' in ordJson.order, false);
     assert.equal('encryptedPassword' in ordJson.order, false);
 
@@ -602,6 +627,7 @@ test('Edge Router (Firebase Firestore backend) enforces security, pricing, outag
 });
 
 test('Live Migration enforces SSRF safety, dry-run preview, monotonic Math.max merge, and analytics_daily aggregation', async () => {
+  resetAnalyticsBuffersForTest();
   // 1. SSRF checks
   assert.throws(() => validateSafeRemoteUrl('http://crovo-space.ai.studio'), /https:\/\//);
   assert.throws(() => validateSafeRemoteUrl('https://localhost:3000'), /داخلية|محلية/);
@@ -1196,6 +1222,8 @@ test('Admin recovery protections preserve unclassified grades, distinguish DB er
 
     // 8. Cold-start 429 quota error degrades gracefully on public endpoints & analytics while /api/health returns 503
     const coldEnv: Env = { ...env, FIREBASE_DATABASE_ID: 'quota_cold_test_db' };
+    setAllowQuotaCooldownInMock(true);
+    resetFirestoreQuotaCooldown();
     harness.setQuotaError(true);
 
     const coldHealth = await handleApiRequest(new Request('https://crovo.pages.dev/api/health'), coldEnv);
@@ -1238,6 +1266,8 @@ test('Admin recovery protections preserve unclassified grades, distinguish DB er
     assert.equal(coldEvJson.skippedQuota, true);
     harness.setQuotaError(false);
   } finally {
+    setAllowQuotaCooldownInMock(false);
+    resetFirestoreQuotaCooldown();
     harness.restoreFetch();
   }
 });

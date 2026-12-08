@@ -1,0 +1,468 @@
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Lock, Search, Sparkles, Wrench, X } from 'lucide-react';
+import {
+  STUDENT_TOOLS,
+  TOOL_CATEGORIES,
+  getToolMeta,
+  isValidToolId,
+} from '../../utils/studentToolsLogic';
+import type { StudentToolMeta, ToolCategory, ToolId } from './toolTypes';
+import { ToolIcon } from './toolIcons';
+import { ToolShell } from './ToolShell';
+
+// Direct imports for lightweight native tools
+import { CalculatorTool } from './CalculatorTool';
+import { UnitConverterTool } from './UnitConverterTool';
+import { GpaCalculatorTool } from './GpaCalculatorTool';
+import { WordCounterTool } from './WordCounterTool';
+import { PomodoroTool } from './PomodoroTool';
+import { MarkdownTool } from './MarkdownTool';
+import { TextTools } from './TextTools';
+import { JsonTool } from './JsonTool';
+import { RegexTool } from './RegexTool';
+import { EncodeTool } from './EncodeTool';
+import { HashTool } from './HashTool';
+import { JwtTool } from './JwtTool';
+import { DiffTool } from './DiffTool';
+import { BaseConverterTool } from './BaseConverterTool';
+import { TimestampTool } from './TimestampTool';
+import { ColorTool } from './ColorTool';
+import { ImageCompressTool } from './ImageCompressTool';
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastError = err;
+        await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  });
+}
+
+class ToolErrorBoundary extends React.Component<
+  { children: React.ReactNode; onBack: () => void; onRetry: () => void },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode; onBack: () => void; onRetry: () => void }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="clay-card p-6 sm:p-8 text-center space-y-4">
+          <p className="text-sm font-bold font-ios text-slate-800">
+            حدث تعذر مؤقت أثناء تحميل الأداة. اضغط إعادة المحاولة أو أعد تحميل الصفحة.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false });
+                this.props.onRetry();
+              }}
+              className="min-h-[44px] px-5 rounded-full clay-apple-blue text-xs sm:text-sm font-black font-ios text-white cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              onClick={this.props.onBack}
+              className="min-h-[44px] px-5 rounded-full clay-btn text-xs sm:text-sm font-bold font-ios text-slate-700 cursor-pointer"
+            >
+              العودة لكل الأدوات
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+// Lazy-loaded heavy PDF engine tools so initial hub render stays instant
+const PdfEditorTool = lazyWithRetry(() =>
+  import('./PdfEditorTool').then((m) => ({ default: m.PdfEditorTool }))
+);
+const PdfMergeTool = lazyWithRetry(() =>
+  import('./PdfMergeTool').then((m) => ({ default: m.PdfMergeTool }))
+);
+const PdfSplitTool = lazyWithRetry(() =>
+  import('./PdfSplitTool').then((m) => ({ default: m.PdfSplitTool }))
+);
+const PdfCompressTool = lazyWithRetry(() =>
+  import('./PdfCompressTool').then((m) => ({ default: m.PdfCompressTool }))
+);
+const ImageToPdfTool = lazyWithRetry(() =>
+  import('./ImageToPdfTool').then((m) => ({ default: m.ImageToPdfTool }))
+);
+
+function parseToolFromLocation(): ToolId | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/tools\/([a-z0-9-]+)\/?$/i);
+  if (!match) return null;
+  const slug = match[1].toLowerCase();
+  return isValidToolId(slug) ? slug : null;
+}
+
+const PdfLoadingFallback: React.FC = () => (
+  <div className="clay-card p-8 text-center space-y-2">
+    <div className="w-10 h-10 rounded-full clay-apple-blue mx-auto animate-pulse" />
+    <p className="text-xs sm:text-sm font-bold font-ios text-slate-600">
+      جاري تحميل محرك معالجة الملفات محليًا...
+    </p>
+  </div>
+);
+
+interface StudentToolsPageProps {
+  onBackToLibrary: () => void;
+  resetNonce?: number;
+}
+
+export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
+  onBackToLibrary,
+  resetNonce = 0,
+}) => {
+  const [activeToolId, setActiveToolId] = useState<ToolId | null>(parseToolFromLocation);
+  const [selectedCategory, setSelectedCategory] = useState<'all' | ToolCategory>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [toolRetryKey, setToolRetryKey] = useState(0);
+  const lastResetNonceRef = useRef<number>(resetNonce);
+
+  useEffect(() => {
+    if (resetNonce !== lastResetNonceRef.current) {
+      lastResetNonceRef.current = resetNonce;
+      setActiveToolId(null);
+    }
+  }, [resetNonce]);
+
+  useEffect(() => {
+    const syncFromUrl = () => {
+      setActiveToolId(parseToolFromLocation());
+    };
+    window.addEventListener('popstate', syncFromUrl);
+    return () => window.removeEventListener('popstate', syncFromUrl);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (activeToolId) {
+      const meta = getToolMeta(activeToolId);
+      document.title = `${meta.name} | أدوات الطالب — CROVO SPACE`;
+    } else {
+      document.title = 'أدوات الطالب المجانية — PDF وآلة حاسبة ومبرمجين | CROVO SPACE';
+    }
+  }, [activeToolId]);
+
+  const openTool = useCallback((id: ToolId) => {
+    setActiveToolId(id);
+    if (typeof window !== 'undefined') {
+      const nextPath = `/tools/${id}`;
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState(null, '', nextPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  const goBackToHub = useCallback(() => {
+    setActiveToolId(null);
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== '/tools') {
+        window.history.pushState(null, '', '/tools');
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<'all' | ToolCategory, number> = {
+      all: STUDENT_TOOLS.length,
+      pdf: 0,
+      study: 0,
+      dev: 0,
+    };
+    for (const tool of STUDENT_TOOLS) {
+      counts[tool.category]++;
+    }
+    return counts;
+  }, []);
+
+  const filteredTools = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return STUDENT_TOOLS.filter((tool) => {
+      const catOk = selectedCategory === 'all' || tool.category === selectedCategory;
+      if (!catOk) return false;
+      if (!q) return true;
+      return (
+        tool.name.toLowerCase().includes(q) ||
+        tool.description.toLowerCase().includes(q) ||
+        tool.id.toLowerCase().includes(q) ||
+        tool.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [selectedCategory, searchQuery]);
+
+  const renderActiveTool = (id: ToolId) => {
+    switch (id) {
+      case 'pdf-editor':
+        return (
+          <Suspense fallback={<PdfLoadingFallback />}>
+            <PdfEditorTool />
+          </Suspense>
+        );
+      case 'pdf-merge':
+        return (
+          <Suspense fallback={<PdfLoadingFallback />}>
+            <PdfMergeTool />
+          </Suspense>
+        );
+      case 'pdf-split':
+        return (
+          <Suspense fallback={<PdfLoadingFallback />}>
+            <PdfSplitTool />
+          </Suspense>
+        );
+      case 'pdf-compress':
+        return (
+          <Suspense fallback={<PdfLoadingFallback />}>
+            <PdfCompressTool />
+          </Suspense>
+        );
+      case 'image-compress':
+        return <ImageCompressTool />;
+      case 'image-to-pdf':
+        return (
+          <Suspense fallback={<PdfLoadingFallback />}>
+            <ImageToPdfTool />
+          </Suspense>
+        );
+      case 'calculator':
+        return <CalculatorTool />;
+      case 'unit-converter':
+        return <UnitConverterTool />;
+      case 'gpa':
+        return <GpaCalculatorTool />;
+      case 'word-counter':
+        return <WordCounterTool />;
+      case 'pomodoro':
+        return <PomodoroTool />;
+      case 'markdown':
+        return <MarkdownTool />;
+      case 'text':
+        return <TextTools />;
+      case 'json':
+        return <JsonTool />;
+      case 'regex':
+        return <RegexTool />;
+      case 'encode':
+        return <EncodeTool />;
+      case 'hash':
+        return <HashTool />;
+      case 'jwt':
+        return <JwtTool />;
+      case 'diff':
+        return <DiffTool />;
+      case 'base':
+        return <BaseConverterTool />;
+      case 'time':
+        return <TimestampTool />;
+      case 'color':
+        return <ColorTool />;
+    }
+  };
+
+  if (activeToolId) {
+    const meta = getToolMeta(activeToolId);
+    return (
+      <ToolShell
+        meta={meta}
+        onBack={goBackToHub}
+        compactWidth={activeToolId === 'calculator'}
+      >
+        <ToolErrorBoundary
+          key={`${activeToolId}-${toolRetryKey}`}
+          onBack={goBackToHub}
+          onRetry={() => setToolRetryKey((k) => k + 1)}
+        >
+          {renderActiveTool(activeToolId)}
+        </ToolErrorBoundary>
+      </ToolShell>
+    );
+  }
+
+  const categoryLabelMap: Record<ToolCategory, string> = {
+    pdf: 'PDF والملفات',
+    study: 'المذاكرة والإنتاجية',
+    dev: 'أدوات المبرمجين',
+  };
+
+  return (
+    <section
+      data-testid="student-tools-hub"
+      className="max-w-6xl mx-auto px-3 sm:px-6 py-6 sm:py-8 space-y-6"
+      dir="rtl"
+    >
+      {/* Top Back to Main Library Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={onBackToLibrary}
+          className="clay-btn px-4 py-2.5 min-h-[44px] rounded-full text-xs sm:text-sm font-black font-ios text-slate-700 hover:text-indigo-700 inline-flex items-center gap-2 cursor-pointer"
+        >
+          <span>العودة إلى المكتبة الرئيسية</span>
+        </button>
+
+        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full clay-inset text-[11px] font-bold font-ios text-emerald-700">
+          <Lock className="w-3.5 h-3.5 shrink-0" />
+          <span>22 أداة مجانية · معالجة محلية 100% داخل متصفحك</span>
+        </div>
+      </div>
+
+      {/* Hero Header Card */}
+      <div className="clay-card ambient-ice p-6 sm:p-8 text-center space-y-4 border border-white/90">
+        <div className="w-16 h-16 rounded-3xl clay-apple-blue text-white flex items-center justify-center mx-auto shadow-md">
+          <Wrench className="w-8 h-8" />
+        </div>
+        <div className="space-y-2">
+          <h1 className="text-3xl sm:text-4xl font-bold font-decorative text-slate-900">
+            أدوات الطالب
+          </h1>
+          <p className="text-xs sm:text-sm font-ios text-slate-600 max-w-2xl mx-auto leading-relaxed">
+            مجموعة متكاملة من 22 أداة عملية للدراسة والملفات والبرمجة، تعمل فورًا داخل المتصفح دون تسجيل أو رفع ملفاتك إلى أي خادم.
+          </p>
+        </div>
+
+        {/* Instant Search Input */}
+        <div className="max-w-xl mx-auto relative">
+          <Search className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="ابحث عن أداة (مثل: PDF، حاسبة، GPA، JSON، Regex...)"
+            data-testid="student-tools-search"
+            className="w-full clay-inset rounded-full py-3 pr-11 pl-10 text-xs sm:text-sm font-bold font-ios text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="مسح البحث"
+              onClick={() => setSearchQuery('')}
+              className="w-7 h-7 rounded-full clay-btn flex items-center justify-center absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Category Filters */}
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        {TOOL_CATEGORIES.map((cat) => {
+          const isActive = selectedCategory === cat.id;
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setSelectedCategory(cat.id)}
+              data-testid={`tools-filter-${cat.id}`}
+              className={`min-h-[44px] px-4 py-2 rounded-full text-xs sm:text-sm font-black font-ios inline-flex items-center gap-2 transition cursor-pointer ${
+                isActive
+                  ? 'clay-apple-blue text-white shadow-md'
+                  : 'clay-btn text-slate-700 hover:text-indigo-700'
+              }`}
+            >
+              <span>{cat.label}</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-mono ${
+                  isActive ? 'bg-white/25 text-white' : 'clay-inset text-indigo-700'
+                }`}
+              >
+                {categoryCounts[cat.id]}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tools Grid */}
+      {filteredTools.length === 0 ? (
+        <div className="clay-card p-8 text-center space-y-3">
+          <p className="text-sm font-bold font-ios text-slate-700">
+            لا توجد أدوات مطابقة لعبارة البحث "{searchQuery}".
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setSelectedCategory('all');
+            }}
+            className="min-h-[44px] px-5 rounded-full clay-purple-soft text-xs font-black font-ios cursor-pointer"
+          >
+            عرض جميع الأدوات ({STUDENT_TOOLS.length})
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filteredTools.map((tool: StudentToolMeta) => (
+            <button
+              key={tool.id}
+              type="button"
+              onClick={() => openTool(tool.id)}
+              data-testid={`tool-card-${tool.id}`}
+              className="clay-card p-5 text-right flex flex-col justify-between gap-4 hover:-translate-y-0.5 transition-all cursor-pointer group border border-white/90"
+            >
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="w-12 h-12 rounded-2xl clay-apple-blue text-white flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
+                    <ToolIcon id={tool.id} className="w-6 h-6" />
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    <span className="px-2.5 py-1 rounded-full clay-inset text-[10px] font-bold font-ios text-slate-600">
+                      {categoryLabelMap[tool.category]}
+                    </span>
+                    {tool.badge && (
+                      <span className="px-2.5 py-1 rounded-full clay-purple-soft text-[10px] font-black font-ios inline-flex items-center gap-1">
+                        <Sparkles className="w-3 h-3" />
+                        <span>{tool.badge}</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <h2 className="text-base sm:text-lg font-black font-ios text-slate-900 group-hover:text-indigo-700 transition-colors">
+                    {tool.name}
+                  </h2>
+                  <p className="text-xs font-ios text-slate-600 mt-1 leading-relaxed line-clamp-2">
+                    {tool.description}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-slate-200/70">
+                <span className="text-xs font-black font-ios text-indigo-700">فتح الأداة</span>
+                <span className="w-8 h-8 rounded-full clay-inset flex items-center justify-center text-indigo-700 group-hover:bg-indigo-600 group-hover:text-white transition-colors">
+                  <ArrowLeft className="w-4 h-4" />
+                </span>
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+};

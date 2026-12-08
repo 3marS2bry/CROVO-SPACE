@@ -5,6 +5,7 @@ import {
   BadgeCheck,
   BarChart3,
   Bell,
+  BookMarked,
   BookOpen,
   CheckCircle2,
   Eye,
@@ -17,6 +18,7 @@ import {
   LogOut,
   Megaphone,
   MessageSquare,
+  Newspaper,
   PlusCircle,
   RefreshCw,
   RotateCcw,
@@ -49,7 +51,18 @@ import { AdminLibraryTab } from './admin/AdminLibraryTab';
 import { AdminToolTab } from './admin/AdminToolTab';
 import { AdminAdsTab } from './admin/AdminAdsTab';
 import { AdminPollsTab } from './admin/AdminPollsTab';
+import { AdminNewsTab } from './admin/AdminNewsTab';
+import { AdminBooksTab } from './admin/AdminBooksTab';
 import { AdminSecurityTab } from './admin/AdminSecurityTab';
+import { BUNDLE_PLATFORMS_PRICE, FULL_PLATFORM_PRICE } from '../config/prices';
+import {
+  DEFAULT_TELEGRAM_CHANNEL_URL,
+  DEFAULT_TELEGRAM_CONTACT_URL,
+  DEFAULT_TELEGRAM_GROUP_URL,
+  OFFICIAL_WHATSAPP_DIGITS,
+  PAYMENT_WALLET_NUMBER,
+  sanitizeOptionalTelegramGroupUrl,
+} from '../config/contact';
 
 interface AdminDashboardProps {
   onBackToSite: () => void;
@@ -64,6 +77,8 @@ type AdminTab =
   | 'library'
   | 'tool'
   | 'ads'
+  | 'news'
+  | 'books'
   | 'polls'
   | 'comments'
   | 'reports'
@@ -127,19 +142,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [reportNotes, setReportNotes] = useState<Record<string, string>>({});
   const [confirmDeleteCommentId, setConfirmDeleteCommentId] = useState<string | null>(null);
   const [confirmDeleteOrderId, setConfirmDeleteOrderId] = useState<string | null>(null);
+  const [commentFilter, setCommentFilter] = useState<'all' | 'lesson' | 'general'>('all');
 
   // Editable pricing & countdown settings form state
-  const [qureoOfferPrice, setQureoOfferPrice] = useState(50);
-  const [qureoOldPrice, setQureoOldPrice] = useState(100);
-  const [finOfferPrice, setFinOfferPrice] = useState(50);
-  const [finOldPrice, setFinOldPrice] = useState(100);
-  const [bundleOfferPrice, setBundleOfferPrice] = useState(100);
-  const [bundleOldPrice, setBundleOldPrice] = useState(200);
+  const [qureoOfferPrice, setQureoOfferPrice] = useState(FULL_PLATFORM_PRICE);
+  const [qureoOldPrice, setQureoOldPrice] = useState(FULL_PLATFORM_PRICE);
+  const [finOfferPrice, setFinOfferPrice] = useState(FULL_PLATFORM_PRICE);
+  const [finOldPrice, setFinOldPrice] = useState(FULL_PLATFORM_PRICE);
+  const [bundleOfferPrice, setBundleOfferPrice] = useState(BUNDLE_PLATFORMS_PRICE);
+  const [bundleOldPrice, setBundleOldPrice] = useState(BUNDLE_PLATFORMS_PRICE);
   const [offerEndsLocal, setOfferEndsLocal] = useState('');
   const [afterOfferMode, setAfterOfferMode] = useState<'regular_price' | 'extended_offer'>('regular_price');
   const [ordersEnabled, setOrdersEnabled] = useState(true);
-  const [adminWhatsappDisplay, setAdminWhatsappDisplay] = useState('201550324450');
+  const [adminWhatsappDisplay, setAdminWhatsappDisplay] = useState(OFFICIAL_WHATSAPP_DIGITS);
+  const [paymentWalletNumber, setPaymentWalletNumber] = useState(PAYMENT_WALLET_NUMBER);
+  const [backupWhatsappEnabled, setBackupWhatsappEnabled] = useState(false);
+  const [backupWhatsappNumber, setBackupWhatsappNumber] = useState('');
+  const [telegramChannelUrl, setTelegramChannelUrl] = useState(DEFAULT_TELEGRAM_CHANNEL_URL);
+  const [telegramContactUrl, setTelegramContactUrl] = useState(DEFAULT_TELEGRAM_CONTACT_URL);
+  const [telegramGroupUrl, setTelegramGroupUrl] = useState(DEFAULT_TELEGRAM_GROUP_URL);
+  const [competitionMode, setCompetitionMode] = useState(false);
+  const [adminSecretInput, setAdminSecretInput] = useState('');
+  const [adminSecretError, setAdminSecretError] = useState<string | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [showSettingsConfirmPreview, setShowSettingsConfirmPreview] = useState(false);
+
+  useEffect(() => {
+    if (competitionMode && (tab === 'tool' || tab === 'orders' || tab === 'ads')) {
+      setTab('analytics');
+    }
+  }, [competitionMode, tab]);
 
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [notificationsIntervalDays, setNotificationsIntervalDays] = useState(3);
@@ -164,9 +196,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setBundleOldPrice(c.bundleOldPrice);
     setAfterOfferMode(c.afterOfferMode);
     setOrdersEnabled(c.ordersEnabled);
-    setAdminWhatsappDisplay(c.adminWhatsappDisplay);
+    setAdminWhatsappDisplay(c.adminWhatsappDisplay || OFFICIAL_WHATSAPP_DIGITS);
+    setPaymentWalletNumber(c.paymentWalletNumber || PAYMENT_WALLET_NUMBER);
+    setBackupWhatsappEnabled(Boolean(c.backupWhatsappEnabled));
+    setBackupWhatsappNumber(c.backupWhatsappNumber || '');
+    setTelegramChannelUrl(c.telegramChannelUrl || DEFAULT_TELEGRAM_CHANNEL_URL);
+    setTelegramContactUrl(c.telegramContactUrl || DEFAULT_TELEGRAM_CONTACT_URL);
+    setTelegramGroupUrl(c.telegramGroupUrl || DEFAULT_TELEGRAM_GROUP_URL);
     setNotificationsEnabled(c.notificationsEnabled);
     setNotificationsIntervalDays(c.notificationsIntervalDays);
+    setCompetitionMode(Boolean(c.competitionMode));
 
     try {
       const d = new Date(c.offerEndsAt);
@@ -478,6 +517,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleSilentModeSwitch = async () => {
+    const code = adminSecretInput.trim();
+    if (!code || switchingMode) return;
+    setSwitchingMode(true);
+    setAdminSecretError(null);
+    try {
+      const res = await api.adminSwitchModeSilently(code);
+      setAdminSecretInput('');
+      setCompetitionMode(Boolean(res.competitionMode));
+      setData((prev) => (prev ? { ...prev, config: res.config } : prev));
+      onConfigUpdated();
+      void loadOverview();
+    } catch (err) {
+      setAdminSecretError(err instanceof Error ? err.message : 'تعذر تنفيذ التحقق.');
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
   const handleRequestSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     setShowSettingsConfirmPreview(true);
@@ -485,7 +543,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleConfirmSaveSettings = async () => {
     try {
-      await api.adminUpdateSettings({
+      const res = await api.adminUpdateSettings({
         qureoOfferPrice,
         qureoOldPrice,
         finOfferPrice,
@@ -496,11 +554,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         afterOfferMode,
         ordersEnabled,
         adminWhatsappDisplay,
+        paymentWalletNumber,
+        backupWhatsappEnabled,
+        backupWhatsappNumber,
+        telegramChannelUrl,
+        telegramContactUrl,
+        telegramGroupUrl: telegramGroupUrl.trim() ? sanitizeOptionalTelegramGroupUrl(telegramGroupUrl) : '',
         notificationsEnabled,
         notificationsIntervalDays,
       });
       setShowSettingsConfirmPreview(false);
-      flashNotice('تم حفظ الإعدادات وتحديث الموقع للجميع فوراً.');
+      flashNotice(
+        res.savedViaEmergencyFallback
+          ? 'تم حفظ الإعدادات عبر المسار الاحتياطي الفوري أثناء ضغط قاعدة البيانات وتحديث الموقع للجميع.'
+          : 'تم حفظ الإعدادات وتحديث الموقع للجميع فوراً.'
+      );
       onConfigUpdated();
       await loadOverview();
     } catch (err) {
@@ -512,9 +580,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (resettingPrices) return;
     setResettingPrices(true);
     try {
-      const regQureo = Math.max(1, Math.round(Number(qureoOldPrice || 100)));
-      const regFin = Math.max(1, Math.round(Number(finOldPrice || 100)));
-      const regBundle = Math.max(1, Math.round(Number(bundleOldPrice || 200)));
+      const regQureo = Math.max(1, Math.round(Number(qureoOldPrice || FULL_PLATFORM_PRICE)));
+      const regFin = Math.max(1, Math.round(Number(finOldPrice || FULL_PLATFORM_PRICE)));
+      const regBundle = Math.max(1, Math.round(Number(bundleOldPrice || BUNDLE_PLATFORMS_PRICE)));
       const endedIso = new Date(Date.now() - 60_000).toISOString();
 
       const res = await api.adminUpdateSettings({
@@ -782,19 +850,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     cancelled: 'ملغي',
   };
 
-  const navTabs: Array<{ id: AdminTab; label: string; icon: React.ReactNode; testId?: string }> = [
-    { id: 'analytics', label: 'لوحة الإحصائيات', icon: <BarChart3 className="w-3.5 h-3.5" />, testId: 'admin-tab-analytics' },
-    { id: 'orders', label: `الطلبات (${data?.orders.length || 0})`, icon: <ShoppingBag className="w-3.5 h-3.5" />, testId: 'admin-tab-orders' },
-    { id: 'users', label: 'المستخدمون', icon: <Users className="w-3.5 h-3.5" />, testId: 'admin-tab-users' },
-    { id: 'library', label: 'إدارة المكتبة', icon: <BookOpen className="w-3.5 h-3.5" />, testId: 'admin-tab-library' },
-    { id: 'tool', label: 'إدارة الأداة', icon: <Zap className="w-3.5 h-3.5" />, testId: 'admin-tab-tool' },
-    { id: 'ads', label: 'الإعلانات والمعاينة', icon: <Megaphone className="w-3.5 h-3.5" />, testId: 'admin-tab-ads' },
-    { id: 'polls', label: 'الاستفتاءات', icon: <Vote className="w-3.5 h-3.5" />, testId: 'admin-tab-polls' },
-    { id: 'comments', label: `التقييمات (${data?.comments.length || 0})`, icon: <MessageSquare className="w-3.5 h-3.5" />, testId: 'admin-tab-comments' },
-    { id: 'reports', label: `البلاغات (${data?.stats.pendingQuestionReports || 0})`, icon: <Flag className="w-3.5 h-3.5" />, testId: 'admin-tab-reports' },
-    { id: 'settings', label: 'الأسعار والواتساب', icon: <Settings className="w-3.5 h-3.5" />, testId: 'admin-tab-settings' },
-    { id: 'notifications', label: `الإشعارات (${data?.stats.pushActiveCount || 0})`, icon: <Bell className="w-3.5 h-3.5" />, testId: 'admin-tab-notifications' },
-    { id: 'security', label: 'الأمان والنسخ', icon: <ShieldCheck className="w-3.5 h-3.5" />, testId: 'admin-tab-security' },
+  const adminTabGroups: Array<{
+    groupLabel: string;
+    tabs: Array<{ id: AdminTab; label: string; icon: React.ReactNode; testId?: string }>;
+  }> = [
+    {
+      groupLabel: 'إدارة المنصة',
+      tabs: [
+        { id: 'analytics', label: 'نظرة عامة والإحصائيات', icon: <BarChart3 className="w-3.5 h-3.5" />, testId: 'admin-tab-analytics' },
+        { id: 'settings', label: 'الإعدادات العامة والأسعار', icon: <Settings className="w-3.5 h-3.5" />, testId: 'admin-tab-settings' },
+        { id: 'news', label: 'الأخبار والتنبيهات', icon: <Newspaper className="w-3.5 h-3.5" />, testId: 'admin-tab-news' },
+      ],
+    },
+    {
+      groupLabel: 'المكتبة التعليمية',
+      tabs: [
+        { id: 'books', label: 'الكتب ومذكرات PDF', icon: <BookMarked className="w-3.5 h-3.5" />, testId: 'admin-tab-books' },
+        { id: 'library', label: 'إدارة المناهج والمحتوى', icon: <BookOpen className="w-3.5 h-3.5" />, testId: 'admin-tab-library' },
+        { id: 'comments', label: `التقييمات (${data?.comments.length || 0})`, icon: <MessageSquare className="w-3.5 h-3.5" />, testId: 'admin-tab-comments' },
+        { id: 'reports', label: `بلاغات الأسئلة (${data?.stats.pendingQuestionReports || 0})`, icon: <Flag className="w-3.5 h-3.5" />, testId: 'admin-tab-reports' },
+      ],
+    },
+    {
+      groupLabel: 'إدارة المستخدمين',
+      tabs: [
+        { id: 'users', label: 'المستخدمون والصلاحيات', icon: <Users className="w-3.5 h-3.5" />, testId: 'admin-tab-users' },
+      ],
+    },
+    {
+      groupLabel: competitionMode ? 'الأنشطة والأمان' : 'الإدارة التجارية',
+      tabs: [
+        ...(!competitionMode
+          ? [
+              { id: 'tool' as AdminTab, label: 'إدارة الأداة التجارية', icon: <Zap className="w-3.5 h-3.5" />, testId: 'admin-tab-tool' },
+              { id: 'orders' as AdminTab, label: `الطلبات والاشتراكات (${data?.orders.length || 0})`, icon: <ShoppingBag className="w-3.5 h-3.5" />, testId: 'admin-tab-orders' },
+              { id: 'ads' as AdminTab, label: 'الإعلانات التجارية', icon: <Megaphone className="w-3.5 h-3.5" />, testId: 'admin-tab-ads' },
+            ]
+          : []),
+        { id: 'polls', label: 'الاستفتاءات', icon: <Vote className="w-3.5 h-3.5" />, testId: 'admin-tab-polls' },
+        { id: 'notifications', label: `الإشعارات (${data?.stats.pushActiveCount || 0})`, icon: <Bell className="w-3.5 h-3.5" />, testId: 'admin-tab-notifications' },
+        { id: 'security', label: 'الأمان والنسخ', icon: <ShieldCheck className="w-3.5 h-3.5" />, testId: 'admin-tab-security' },
+      ],
+    },
   ];
 
   return (
@@ -905,21 +1002,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* Navigation Tabs */}
-      <div className="flex flex-wrap gap-1.5 p-2 rounded-2xl clay-inset mb-5 text-xs font-bold font-ios">
-        {navTabs.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            data-testid={item.testId}
-            onClick={() => setTab(item.id)}
-            className={`px-3 py-2 rounded-xl flex items-center gap-1.5 transition-all ${
-              tab === item.id ? 'clay-apple-blue text-white shadow-sm' : 'text-slate-600 hover:text-indigo-700'
-            }`}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-          </button>
+      {/* Grouped Navigation Tabs */}
+      <div className="space-y-3 mb-6">
+        {adminTabGroups.map((group) => (
+          <div key={group.groupLabel} className="clay-card p-3 space-y-2 border border-white/80">
+            <div className="text-[11px] font-black font-decorative text-indigo-700 px-1">
+              {group.groupLabel}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {group.tabs.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={item.testId}
+                  onClick={() => setTab(item.id)}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold font-ios flex items-center gap-1.5 transition-all cursor-pointer ${
+                    tab === item.id
+                      ? 'clay-apple-blue text-white shadow-sm'
+                      : 'clay-btn text-slate-700 hover:text-indigo-700'
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
         ))}
       </div>
 
@@ -1621,15 +1729,70 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
+      {/* NEWS & BREAKING ALERTS */}
+      {tab === 'news' && (
+        <AdminNewsTab onNotice={flashNotice} onConfigUpdated={onConfigUpdated} />
+      )}
+
+      {/* BOOKS & PDF LIBRARY */}
+      {tab === 'books' && (
+        <AdminBooksTab onNotice={flashNotice} onConfigUpdated={onConfigUpdated} />
+      )}
+
       {/* COMMENTS & REVIEWS MODERATION */}
       {tab === 'comments' && (
         <div className="clay-card p-4 sm:p-6 space-y-3 text-xs font-ios">
-          {(data?.comments || []).length === 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/70">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `الكل (${data?.comments.length || 0})` },
+                  {
+                    id: 'lesson',
+                    label: `تعليقات الدروس (${(data?.comments || []).filter((c) => c.targetType === 'lesson').length})`,
+                  },
+                  {
+                    id: 'general',
+                    label: `الآراء العامة (${(data?.comments || []).filter((c) => c.targetType !== 'lesson').length})`,
+                  },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCommentFilter(opt.id)}
+                  className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer ${
+                    commentFilter === opt.id
+                      ? 'clay-apple-blue text-white'
+                      : 'clay-btn text-slate-600'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {(data?.comments || []).filter((c) =>
+            commentFilter === 'all'
+              ? true
+              : commentFilter === 'lesson'
+              ? c.targetType === 'lesson'
+              : c.targetType !== 'lesson'
+          ).length === 0 ? (
             <div className="p-6 rounded-2xl clay-inset text-center text-slate-500">
-              لا توجد تعليقات مسجلة حتى الآن.
+              لا توجد تعليقات مطابقة للفلتر المحدد.
             </div>
           ) : (
-            data!.comments.map((cmt) => (
+            (data?.comments || [])
+              .filter((c) =>
+                commentFilter === 'all'
+                  ? true
+                  : commentFilter === 'lesson'
+                  ? c.targetType === 'lesson'
+                  : c.targetType !== 'lesson'
+              )
+              .map((cmt) => (
               <div
                 key={cmt.id}
                 className="clay-inset p-3.5 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -1676,6 +1839,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         تجربة ما بعد واتساب
                       </span>
                     )}
+                    {cmt.targetType === 'lesson' && (
+                      <span className="px-2 py-0.5 rounded-lg bg-indigo-500/15 text-indigo-800 text-[10px] font-bold">
+                        {cmt.lessonTitle ||
+                          (cmt.chapterNum ? `تعليق على المستوى ${cmt.chapterNum}` : 'تعليق على درس')}
+                      </span>
+                    )}
                     {cmt.reportsCount > 0 && (
                       <span className="text-rose-600 font-bold">({cmt.reportsCount} بلاغ)</span>
                     )}
@@ -1688,6 +1857,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <img
                             src={(cmt.attachmentBeforeUrl || cmt.attachmentUrl)!}
                             alt="قبل الحل"
+                            width={40}
+                            height={40}
+                            loading="lazy"
+                            decoding="async"
                             className="w-10 h-10 rounded object-cover"
                           />
                           <span className="text-[10px] font-bold text-amber-700">قبل الحل</span>
@@ -1698,6 +1871,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <img
                             src={cmt.attachmentAfterUrl}
                             alt="بعد الحل"
+                            width={40}
+                            height={40}
+                            loading="lazy"
+                            decoding="async"
                             className="w-10 h-10 rounded object-cover"
                           />
                           <span className="text-[10px] font-bold text-emerald-700">بعد الحل</span>
@@ -1893,15 +2070,116 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </label>
 
               <label className="block p-3 rounded-2xl clay-inset">
-                <span className="font-bold block mb-1">رقم واتساب استقبال رسائل العملاء (Click-to-Chat):</span>
+                <span className="font-bold block mb-1">
+                  رقم واتساب الرسمي للطلبات والدعم (Click-to-Chat):
+                </span>
                 <input
                   type="text"
                   dir="ltr"
+                  data-testid="settings-whatsapp-input"
                   value={adminWhatsappDisplay}
                   onChange={(e) => setAdminWhatsappDisplay(e.target.value)}
+                  placeholder={OFFICIAL_WHATSAPP_DIGITS}
                   className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
                 />
+                <span className="text-[10px] text-slate-500 block mt-1">
+                  الافتراضي المعتمد: +{OFFICIAL_WHATSAPP_DIGITS} (يمنع استخدام رقم محفظة الدفع هنا تلقائياً)
+                </span>
               </label>
+
+              <label className="block p-3 rounded-2xl clay-inset">
+                <span className="font-bold block mb-1">
+                  رقم المحفظة / فودافون كاش (للتحويل المالي فقط):
+                </span>
+                <input
+                  type="text"
+                  dir="ltr"
+                  data-testid="settings-wallet-input"
+                  value={paymentWalletNumber}
+                  onChange={(e) => setPaymentWalletNumber(e.target.value)}
+                  placeholder={PAYMENT_WALLET_NUMBER}
+                  className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
+                />
+                <span className="text-[10px] text-slate-500 block mt-1">
+                  للتحويل المالي اليدوي فقط داخل نافذة الاشتراك ولا يُفتح كواتساب
+                </span>
+              </label>
+
+              <div className="p-3 rounded-2xl clay-inset space-y-2">
+                <label className="flex items-center gap-2 cursor-pointer font-bold">
+                  <input
+                    type="checkbox"
+                    data-testid="settings-backup-whatsapp-toggle"
+                    checked={backupWhatsappEnabled}
+                    onChange={(e) => setBackupWhatsappEnabled(e.target.checked)}
+                  />
+                  <span>تفعيل رقم واتساب احتياطي اختياري</span>
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  data-testid="settings-backup-whatsapp-input"
+                  value={backupWhatsappNumber}
+                  onChange={(e) => setBackupWhatsappNumber(e.target.value)}
+                  disabled={!backupWhatsappEnabled}
+                  placeholder="مثال: 994... أو 201..."
+                  className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left disabled:opacity-50"
+                />
+              </div>
+
+              <div className="p-3 rounded-2xl clay-inset space-y-2">
+                <label className="block">
+                  <span className="font-bold block mb-1">رابط قناة Telegram الرسمية:</span>
+                  <input
+                    type="url"
+                    dir="ltr"
+                    data-testid="settings-telegram-channel-input"
+                    value={telegramChannelUrl}
+                    onChange={(e) => setTelegramChannelUrl(e.target.value)}
+                    placeholder={DEFAULT_TELEGRAM_CHANNEL_URL}
+                    className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-bold block mb-1">رابط تواصل Telegram المباشر:</span>
+                  <input
+                    type="url"
+                    dir="ltr"
+                    data-testid="settings-telegram-contact-input"
+                    value={telegramContactUrl}
+                    onChange={(e) => setTelegramContactUrl(e.target.value)}
+                    placeholder={DEFAULT_TELEGRAM_CONTACT_URL}
+                    className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
+                  />
+                </label>
+                <div className="space-y-1.5 pt-1 border-t border-slate-200/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold">رابط جروب Telegram الرسمي (اختياري):</span>
+                    {telegramGroupUrl && (
+                      <button
+                        type="button"
+                        data-testid="clear-telegram-group-btn"
+                        onClick={() => setTelegramGroupUrl('')}
+                        className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        مسح / إخفاء الرابط
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="url"
+                    dir="ltr"
+                    data-testid="settings-telegram-group-input"
+                    value={telegramGroupUrl}
+                    onChange={(e) => setTelegramGroupUrl(e.target.value)}
+                    placeholder="https://t.me/your_group (اتركه فارغاً لإخفاء بطاقة الجروب)"
+                    className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
+                  />
+                  <span className="text-[10px] text-slate-500 block">
+                    إذا كان فارغاً فلن تظهر بطاقة جروب التليجرام نهائياً في صفحة المجتمع.
+                  </span>
+                </div>
+              </div>
 
               <label className="p-3 rounded-2xl clay-inset flex items-center gap-2.5 cursor-pointer font-bold">
                 <input
@@ -1911,6 +2189,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 />
                 <span>تشغيل استقبال طلبات الاشتراك الجديدة</span>
               </label>
+
+              <div className="p-3 rounded-2xl clay-inset space-y-2 sm:col-span-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    data-testid="admin-secret-input"
+                    aria-label="إدخال الرمز"
+                    dir="ltr"
+                    autoComplete="off"
+                    value={adminSecretInput}
+                    onChange={(e) => {
+                      setAdminSecretInput(e.target.value);
+                      if (adminSecretError) setAdminSecretError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSilentModeSwitch();
+                      }
+                    }}
+                    placeholder="••••••••"
+                    className="px-3 py-2 rounded-xl clay-card font-mono text-sm flex-1 border-none outline-none"
+                  />
+                  <button
+                    type="button"
+                    data-testid="secret-mode-submit"
+                    disabled={switchingMode || !adminSecretInput.trim()}
+                    onClick={handleSilentModeSwitch}
+                    className="clay-btn px-4 py-2 rounded-xl text-xs font-black text-slate-700 hover:text-indigo-700 shrink-0 disabled:opacity-50 cursor-pointer"
+                  >
+                    تم
+                  </button>
+                </div>
+                {adminSecretError && (
+                  <div className="text-[11px] font-bold text-rose-600">{adminSecretError}</div>
+                )}
+              </div>
             </div>
 
             {showSettingsConfirmPreview ? (
@@ -1933,6 +2248,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                   <div className="p-2 rounded-xl bg-white/80" dir="ltr">
                     WhatsApp: {adminWhatsappDisplay}
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/80" dir="ltr">
+                    Wallet: {paymentWalletNumber}
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
+                    واتساب احتياطي: {backupWhatsappEnabled && backupWhatsappNumber ? backupWhatsappNumber : 'معطّل'}
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/80 truncate" dir="ltr">
+                    TG Channel: {telegramChannelUrl}
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/80 truncate" dir="ltr">
+                    TG Contact: {telegramContactUrl}
+                  </div>
+                  <div className="p-2 rounded-xl bg-white/80 truncate font-sans font-bold">
+                    جروب التليجرام: {telegramGroupUrl.trim() ? telegramGroupUrl : 'مخفي (فارغ)'}
                   </div>
                   <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
                     بعد العداد: {afterOfferMode === 'regular_price' ? 'السعر العادي' : 'تمديد العرض'}

@@ -6,6 +6,16 @@ import {
 } from '../../src/data/chaptersData.ts';
 import type { Chapter } from '../../src/types/index.ts';
 import { type AdUnitConfig, buildDefaultAdUnits } from '../../src/utils/adSystem.ts';
+import {
+  DEFAULT_BACKUP_WHATSAPP_ENABLED,
+  DEFAULT_BACKUP_WHATSAPP_NUMBER,
+  DEFAULT_TELEGRAM_CHANNEL_URL,
+  DEFAULT_TELEGRAM_CONTACT_URL,
+  DEFAULT_TELEGRAM_GROUP_URL,
+  OFFICIAL_WHATSAPP_DIGITS,
+  PAYMENT_WALLET_NUMBER,
+  sanitizeWhatsappDigits,
+} from '../../src/config/contact.ts';
 
 export type { AdUnitConfig };
 
@@ -55,8 +65,15 @@ export interface PublicSiteConfig {
   afterOfferMode: 'regular_price' | 'extended_offer';
   ordersEnabled: boolean;
   pollClosed: boolean;
+  competitionMode: boolean;
   whatsappNumber: string;
   adminWhatsappDisplay: string;
+  paymentWalletNumber: string;
+  backupWhatsappNumber: string;
+  backupWhatsappEnabled: boolean;
+  telegramChannelUrl: string;
+  telegramContactUrl: string;
+  telegramGroupUrl: string;
   offerText: string;
   notificationsEnabled: boolean;
   notificationsIntervalDays: number;
@@ -139,8 +156,8 @@ export const DEFAULT_TOOL_VIDEOS: ToolVideoConfig[] = [
   },
 ];
 
-export function buildDefaultSiteConfig(whatsappFallback = '201550324450'): PublicSiteConfig {
-  const cleanPhone = (whatsappFallback || '201550324450').replace(/\D/g, '') || '201550324450';
+export function buildDefaultSiteConfig(whatsappFallback = OFFICIAL_WHATSAPP_DIGITS): PublicSiteConfig {
+  const cleanPhone = sanitizeWhatsappDigits(whatsappFallback, OFFICIAL_WHATSAPP_DIGITS);
   const heroPromo = {
     enabled: true,
     title: 'أداة CROVO ومكتبة الحلول الموثوقة لطلاب البكالوريا',
@@ -148,13 +165,13 @@ export function buildDefaultSiteConfig(whatsappFallback = '201550324450'): Publi
   };
   const promoBanner = {
     enabled: true,
-    text: 'العرض متاح الآن لفترة محدودة — اشترك قبل انتهاء العداد!',
+    text: 'حل ترم واحد بـ 49 ج · المنصة بالكامل (ترمين) بـ 99 ج · المنصتين معاً بـ 199 ج',
   };
   const libraryAd: PublicSiteConfig['libraryAd'] = {
     enabled: true,
     title: 'تحتاج مساعدة منظمة لإنهاء دروس المنصة بسرعة؟',
     subtitle: 'أداة CROVO متوفرة للاشتراك الميسّر مع متابعة مباشرة وتأكيد يدوي عبر واتساب.',
-    priceText: 'ابتداءً من 50 ج بدلاً من 100 ج',
+    priceText: 'ترم واحد بـ 49 ج · المنصة كاملة بـ 99 ج · المنصتين بـ 199 ج',
     ctaText: 'اشترك الآن في الأداة',
     ctaLink: '/#order-section',
     delaySeconds: 18,
@@ -166,20 +183,27 @@ export function buildDefaultSiteConfig(whatsappFallback = '201550324450'): Publi
 
   return {
     id: 'public',
-    qureoOldPrice: 100,
-    qureoOfferPrice: 50,
-    finOldPrice: 100,
-    finOfferPrice: 50,
-    bundleOldPrice: 200,
-    bundleOfferPrice: 100,
+    qureoOldPrice: 99,
+    qureoOfferPrice: 99,
+    finOldPrice: 99,
+    finOfferPrice: 99,
+    bundleOldPrice: 199,
+    bundleOfferPrice: 199,
     offerDurationHours: 48,
-    offerEndsAt: new Date(Date.now() + 48 * 3600_000).toISOString(),
+    offerEndsAt: new Date(Date.now() - 3600_000).toISOString(),
     afterOfferMode: 'regular_price',
     ordersEnabled: true,
     pollClosed: false,
+    competitionMode: false,
     whatsappNumber: cleanPhone,
     adminWhatsappDisplay: cleanPhone,
-    offerText: 'خصم لفترة محدودة على باقات المساعدة والاشتراك في CROVO SPACE!',
+    paymentWalletNumber: PAYMENT_WALLET_NUMBER,
+    backupWhatsappNumber: DEFAULT_BACKUP_WHATSAPP_NUMBER,
+    backupWhatsappEnabled: DEFAULT_BACKUP_WHATSAPP_ENABLED,
+    telegramChannelUrl: DEFAULT_TELEGRAM_CHANNEL_URL,
+    telegramContactUrl: DEFAULT_TELEGRAM_CONTACT_URL,
+    telegramGroupUrl: DEFAULT_TELEGRAM_GROUP_URL,
+    offerText: 'باقات الاشتراك المباشر في CROVO SPACE (ترم واحد 49 ج، المنصة كاملة 99 ج، المنصتين 199 ج)',
     notificationsEnabled: true,
     notificationsIntervalDays: 3,
     heroPromo,

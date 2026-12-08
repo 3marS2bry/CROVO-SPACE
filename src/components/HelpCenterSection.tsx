@@ -12,11 +12,22 @@ import {
 import { WhatsAppIcon, TelegramIcon } from './SocialIcons';
 import { PushPreferenceWidget } from './NotificationPrompt';
 import { examSolverFaqs } from '../data/chaptersData';
+import type { PublicConfig } from '../utils/api';
+import {
+  buildDirectWhatsappUrl,
+  buildTelegramChatUrl,
+  formatWhatsappDisplay,
+  resolveActiveWhatsappDigits,
+  resolveBackupWhatsappDigits,
+  resolveTelegramContactUrl,
+} from '../config/contact';
 
 interface HelpCenterSectionProps {
   adminWhatsappDisplay: string;
+  config?: PublicConfig | null;
   onOpenToolDetails: () => void;
   onOpenSubscription: (channel?: 'whatsapp' | 'telegram') => void;
+  competitionMode?: boolean;
 }
 
 const HELP_TABS = [
@@ -66,17 +77,27 @@ const HELP_TABS = [
 
 export const HelpCenterSection: React.FC<HelpCenterSectionProps> = ({
   adminWhatsappDisplay,
+  config,
   onOpenToolDetails,
   onOpenSubscription,
+  competitionMode = false,
 }) => {
   const [activeTab, setActiveTab] = useState<(typeof HELP_TABS)[number]['id']>('library');
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
-  const current = HELP_TABS.find((t) => t.id === activeTab) || HELP_TABS[0];
+  const visibleTabs = competitionMode ? HELP_TABS.filter((t) => t.id !== 'tool') : HELP_TABS;
+  const current = visibleTabs.find((t) => t.id === activeTab) || visibleTabs[0];
 
-  const cleanWa = adminWhatsappDisplay.replace(/[^\d]/g, '') || '201550324450';
-  const waHelpLink = `https://wa.me/${cleanWa}?text=${encodeURIComponent(
-    'السلام عليكم، عندي استفسار بخصوص مكتبة أو أداة CROVO SPACE.'
-  )}`;
+  const primaryWhatsappDigits = resolveActiveWhatsappDigits({
+    adminWhatsappDisplay,
+    ...config,
+  });
+  const backupWhatsappDigits = resolveBackupWhatsappDigits(config);
+  const supportQuery = 'السلام عليكم، عندي استفسار بخصوص مكتبة أو أداة CROVO SPACE.';
+  const waHelpLink = buildDirectWhatsappUrl(primaryWhatsappDigits, supportQuery);
+  const backupWaHelpLink = backupWhatsappDigits
+    ? buildDirectWhatsappUrl(backupWhatsappDigits, supportQuery)
+    : null;
+  const telegramDirectLink = buildTelegramChatUrl(resolveTelegramContactUrl(config), supportQuery);
 
   return (
     <section
@@ -93,31 +114,39 @@ export const HelpCenterSection: React.FC<HelpCenterSectionProps> = ({
               <span>مركز المساعدة السريعة</span>
             </div>
             <h2 className="text-lg sm:text-2xl font-black font-decorative text-slate-900">
-              كل اللي محتاج تعرفه عن المكتبة والأداة
+              {competitionMode
+                ? 'كل اللي محتاج تعرفه عن المكتبة والمذاكرة'
+                : 'كل اللي محتاج تعرفه عن المكتبة والأداة'}
             </h2>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenToolDetails}
-              className="clay-btn px-3.5 py-2 rounded-xl text-xs font-bold text-indigo-600 font-ios"
-            >
-              تفاصيل الأداة
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenSubscription()}
-              className="clay-apple-blue px-3.5 py-2 rounded-xl text-xs font-bold text-white font-ios"
-            >
-              طلب اشتراك
-            </button>
-          </div>
+          {!competitionMode && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onOpenToolDetails}
+                className="clay-btn px-3.5 py-2 rounded-xl text-xs font-bold text-indigo-600 font-ios"
+              >
+                تفاصيل الأداة
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenSubscription()}
+                className="clay-apple-blue px-3.5 py-2 rounded-xl text-xs font-bold text-white font-ios"
+              >
+                طلب اشتراك
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Category Tabs */}
-        <div className="clay-pill-track grid grid-cols-2 sm:grid-cols-4 gap-1 p-1">
-          {HELP_TABS.map((item) => {
+        <div
+          className={`clay-pill-track grid grid-cols-2 ${
+            competitionMode ? 'sm:grid-cols-3' : 'sm:grid-cols-4'
+          } gap-1 p-1`}
+        >
+          {visibleTabs.map((item) => {
             const Icon = item.icon;
             const isActive = item.id === activeTab;
             return (
@@ -162,35 +191,71 @@ export const HelpCenterSection: React.FC<HelpCenterSectionProps> = ({
 
           <div className="p-3.5 sm:p-4 rounded-2xl clay-inset ambient-sage flex flex-col justify-between gap-2.5">
             <div>
-              <div className="flex items-center gap-1.5 text-xs sm:text-sm font-black font-ios text-slate-900">
-                <MessageCircle className="w-4 h-4 text-emerald-500" />
-                <span>محتاج تواصل مباشر؟</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs sm:text-sm font-black font-ios text-slate-900">
+                  <MessageCircle className="w-4 h-4 text-emerald-500" />
+                  <span>محتاج تواصل مباشر؟</span>
+                </div>
+                <span
+                  dir="ltr"
+                  data-testid="help-whatsapp-display"
+                  className="text-[11px] font-mono font-bold text-emerald-700"
+                >
+                  {formatWhatsappDisplay(primaryWhatsappDigits)}
+                </span>
               </div>
               <p className="text-[11px] text-slate-600 font-ios mt-1">
                 لو واجهتك أي مشكلة أو عاوز تسأل على عرض، تواصل مباشرة على واتساب أو تليجرام.
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <a
                 href={waHelpLink}
                 target="_blank"
                 rel="noopener noreferrer"
+                data-testid="help-whatsapp-btn"
                 className="clay-whatsapp flex-1 py-2 px-3 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 font-ios"
               >
                 <WhatsAppIcon className="w-4 h-4" />
                 <span>واتساب مباشر</span>
               </a>
 
-              <button
-                type="button"
-                onClick={() => onOpenSubscription('telegram')}
-                data-testid="help-telegram-btn"
-                className="clay-telegram py-2 px-3.5 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 font-ios cursor-pointer"
+              {backupWaHelpLink && (
+                <a
+                  href={backupWaHelpLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="help-backup-whatsapp-btn"
+                  className="clay-btn py-2 px-3 rounded-xl text-xs font-bold text-emerald-700 flex items-center justify-center gap-1.5 font-ios"
+                >
+                  <WhatsAppIcon className="w-4 h-4" />
+                  <span>واتساب احتياطي</span>
+                </a>
+              )}
+
+              {!competitionMode && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSubscription('telegram')}
+                  data-testid="help-telegram-btn"
+                  className="clay-telegram py-2 px-3.5 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 font-ios cursor-pointer"
+                >
+                  <TelegramIcon className="w-4 h-4" />
+                  <span>طلب عبر تليجرام</span>
+                </button>
+              )}
+
+              <a
+                href={telegramDirectLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="help-telegram-direct-link"
+                className="clay-btn py-2 px-3 rounded-xl text-xs font-bold text-sky-700 flex items-center justify-center gap-1.5 font-ios"
               >
-                <TelegramIcon className="w-4 h-4" />
-                <span>تليجرام مباشر</span>
-              </button>
+                <TelegramIcon className="w-3.5 h-3.5" />
+                <span>دعم تليجرام</span>
+              </a>
             </div>
           </div>
         </div>

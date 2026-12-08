@@ -18,12 +18,12 @@ import {
 import { Chapter } from '../types';
 
 const sampleConfig = {
-  qureoOfferPrice: 50,
-  qureoOldPrice: 100,
-  finOfferPrice: 50,
-  finOldPrice: 100,
-  bundleOfferPrice: 100,
-  bundleOldPrice: 200,
+  qureoOfferPrice: 99,
+  qureoOldPrice: 99,
+  finOfferPrice: 99,
+  finOldPrice: 99,
+  bundleOfferPrice: 199,
+  bundleOldPrice: 199,
   offerEndsAt: new Date(Date.now() + 3600_000).toISOString(),
   afterOfferMode: 'regular_price' as const,
 };
@@ -183,31 +183,31 @@ test('shouldShowTimedLibraryAd enforces 60s delay, 24h cooldown, and single-moda
   );
 });
 
-test('calculateClientPricing enforces 50% offer pricing and reverts after expiration', () => {
+test('calculateClientPricing enforces canonical 99/199 pricing and handles expiration correctly', () => {
   const bac1 = calculateClientPricing({ grade: 'bac1', platforms: ['qureo'] }, sampleConfig);
-  assert.equal(bac1.oldPrice, 100);
-  assert.equal(bac1.finalPrice, 50);
-  assert.equal(bac1.discountPercent, 50);
+  assert.equal(bac1.oldPrice, 99);
+  assert.equal(bac1.finalPrice, 99);
+  assert.equal(bac1.discountPercent, 0);
 
   const bac2Java = calculateClientPricing(
     { grade: 'bac2', platforms: ['qureo'], qureoSection: 'java' },
     sampleConfig
   );
-  assert.equal(bac2Java.finalPrice, 50);
+  assert.equal(bac2Java.finalPrice, 99);
 
   const bac2Fin = calculateClientPricing(
     { grade: 'bac2', platforms: ['financial'] },
     sampleConfig
   );
-  assert.equal(bac2Fin.finalPrice, 50);
+  assert.equal(bac2Fin.finalPrice, 99);
 
   const bac2Both = calculateClientPricing(
     { grade: 'bac2', platforms: ['qureo', 'financial'], qureoSection: 'java' },
     sampleConfig
   );
-  assert.equal(bac2Both.oldPrice, 200);
-  assert.equal(bac2Both.finalPrice, 100);
-  assert.equal(bac2Both.discountPercent, 50);
+  assert.equal(bac2Both.oldPrice, 199);
+  assert.equal(bac2Both.finalPrice, 199);
+  assert.equal(bac2Both.discountPercent, 0);
 
   const expiredConfig = {
     ...sampleConfig,
@@ -217,30 +217,31 @@ test('calculateClientPricing enforces 50% offer pricing and reverts after expira
     { grade: 'bac2', platforms: ['qureo', 'financial'], qureoSection: 'java' },
     expiredConfig
   );
-  assert.equal(afterExpiry.finalPrice, 200);
+  assert.equal(afterExpiry.finalPrice, 199);
   assert.equal(afterExpiry.offerApplied, false);
 });
 
 test('calculateDiscountPercent computes accurate dynamic discount percentage', () => {
   assert.equal(calculateDiscountPercent(100, 50), 50);
-  assert.equal(calculateDiscountPercent(450, 50), 89);
+  assert.equal(calculateDiscountPercent(200, 100), 50);
   assert.equal(calculateDiscountPercent(100, 100), 0);
   assert.equal(calculateDiscountPercent(0, 50), 0);
 });
 
-test('buildClientWhatsappUrl matches official verbatim template cleanly with and without optional fields', () => {
-  const url = buildClientWhatsappUrl('201550324450', {
+test('buildClientWhatsappUrl matches official template cleanly, enforces canonical WhatsApp, and NEVER leaks platformPassword', () => {
+  const url = buildClientWhatsappUrl('994402062827', {
     fullName: 'عمر صبري',
     grade: 'bac2',
     platformLabel: 'QUREO + ثقافة مالية',
     sectionDetails: 'QUREO (Java) + ثقافة مالية',
     platformUsername: 'omar_dev',
     platformPassword: 'MyPassword!99',
-    oldPrice: 200,
-    finalPrice: 100,
+    oldPrice: 199,
+    finalPrice: 199,
     paymentMethod: 'محفظة إلكترونية (كاش)',
     orderCode: 'CRV-123456',
   });
+  assert.ok(url.startsWith('https://wa.me/994402062827?text='));
   const decoded = decodeURIComponent(url);
   assert.ok(decoded.includes('━━━ 𝐂𝐑𝐎𝐕𝐎 𝐒𝐏𝐀𝐂𝐄 ━━━'));
   assert.ok(decoded.includes('𝐍𝐄𝐖 𝐎𝐑𝐃𝐄𝐑 | طلب اشتراك'));
@@ -250,23 +251,25 @@ test('buildClientWhatsappUrl matches official verbatim template cleanly with and
   assert.ok(decoded.includes('• المنصة: QUREO + ثقافة مالية'));
   assert.ok(decoded.includes('• القسم: QUREO (Java) + ثقافة مالية'));
   assert.ok(decoded.includes('• اليوزر: omar_dev'));
-  assert.ok(decoded.includes('• الباسورد: MyPassword!99'));
-  assert.ok(decoded.includes('• قبل الخصم: 200 ج'));
-  assert.ok(decoded.includes('• بعد الخصم: 100 ج'));
+  assert.equal(decoded.includes('MyPassword!99'), false);
+  assert.ok(decoded.includes('• حالة الحساب: مؤمن ومشفر لدى الإدارة'));
+  assert.ok(decoded.includes('• قبل الخصم: 199 ج'));
+  assert.ok(decoded.includes('• بعد الخصم: 199 ج'));
   assert.ok(decoded.includes('• الدفع: محفظة إلكترونية (كاش)'));
   assert.ok(decoded.includes('✪ رقم الطلب: #CRV-123456'));
   assert.ok(decoded.includes('• ♕ 𝑶𝒎𝒂𝒓 𝑺𝒂𝒃𝒓𝒚'));
 
-  // Without optional sectionDetails or credentials: no empty labels
-  const minimalUrl = buildClientWhatsappUrl('201550324450', {
+  // Payment wallet number (01550324450) passed mistakenly MUST safely fall back to canonical +994402062827
+  const minimalUrl = buildClientWhatsappUrl('01550324450', {
     fullName: 'عمر صبري',
     grade: 'bac1',
     platformLabel: 'QUREO',
-    oldPrice: 100,
-    finalPrice: 50,
+    oldPrice: 99,
+    finalPrice: 99,
     paymentMethod: 'محفظة إلكترونية (كاش)',
     orderCode: 'CRV-654321',
   });
+  assert.ok(minimalUrl.startsWith('https://wa.me/994402062827?text='));
   const decodedMin = decodeURIComponent(minimalUrl);
   assert.ok(!decodedMin.includes('• القسم:'));
   assert.ok(!decodedMin.includes('• اليوزر:'));

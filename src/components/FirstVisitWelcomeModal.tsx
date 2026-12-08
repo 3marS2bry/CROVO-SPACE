@@ -32,9 +32,10 @@ const GoogleMark: React.FC = () => (
   </svg>
 );
 
-export const FirstVisitWelcomeModal: React.FC<{ onVisibilityChange?: (visible: boolean) => void }> = ({
-  onVisibilityChange,
-}) => {
+export const FirstVisitWelcomeModal: React.FC<{
+  onVisibilityChange?: (visible: boolean) => void;
+  competitionMode?: boolean;
+}> = ({ onVisibilityChange, competitionMode = false }) => {
   const { user, loading, consumePendingAction, loginWithGoogle } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [mode, setMode] = useState<'login' | 'register'>('register');
@@ -283,7 +284,11 @@ export const FirstVisitWelcomeModal: React.FC<{ onVisibilityChange?: (visible: b
           
           <div className="flex items-center justify-center gap-1.5 text-[11px] text-emerald-700 font-ios pt-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            <span>تسجيل آمن وسريع بنقرة واحدة — يربط حسابك فوراً بمشترياتك وطلباتك.</span>
+            <span>
+              {competitionMode
+                ? 'تسجيل آمن وسريع بنقرة واحدة — يحفظ تقدمك في المكتبة ومذكراتك المحفوظة.'
+                : 'تسجيل آمن وسريع بنقرة واحدة — يربط حسابك فوراً بمشترياتك وطلباتك.'}
+            </span>
           </div>
         </div>
 

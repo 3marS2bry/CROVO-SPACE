@@ -2,15 +2,51 @@ export type AcademicGrade = 'bac1' | 'bac2';
 
 export type SectionType = 'js' | 'py' | 'fin';
 
+export type CurriculumItemKind = 'lesson' | 'review' | 'exam';
+
+export interface CurriculumExercise {
+  order: number;
+  title: string;
+  kind: CurriculumItemKind;
+  prompt: string;
+  answer: string;
+  code?: boolean;
+  explanation?: string;
+}
+
+export interface CurriculumLesson {
+  order: number;
+  title: string;
+  kind: CurriculumItemKind;
+  exercises: CurriculumExercise[];
+}
+
+export interface CurriculumReviewSection {
+  title: string;
+  kind: 'review' | 'exam';
+  matchedQuestionIndices: number[];
+  extraExercises?: CurriculumExercise[];
+  alignmentNote?: string;
+}
+
 export interface QuestionItem {
   q: string;
   a: string;
   code?: boolean;
+  prompt?: string;
+  explanation?: string;
+  itemKind?: CurriculumItemKind;
+  lessonOrder?: number;
+  lessonTitle?: string;
 }
 
 export interface Chapter {
   num: number;
   title?: string;
+  curriculumLevelCode?: number;
+  chapterKind?: 'lessons' | 'comprehension_check';
+  lessons?: CurriculumLesson[];
+  reviewSection?: CurriculumReviewSection;
   qs: QuestionItem[];
 }
 
@@ -39,4 +75,48 @@ export interface ToolVideo {
   title: string;
   description: string;
   tag: string;
+}
+
+export type NewsColor = 'indigo' | 'sky' | 'emerald' | 'amber' | 'rose' | 'purple';
+export type NewsSize = 'sm' | 'md' | 'lg';
+
+export interface NewsItemRecord {
+  id: string;
+  title: string;
+  content: string;
+  color: NewsColor;
+  size: NewsSize;
+  isUrgent: boolean;
+  displaySeconds: number;
+  startsAt: string | null;
+  endsAt: string | null;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CommentLessonContext {
+  targetType?: 'general' | 'lesson';
+  targetGrade?: AcademicGrade;
+  targetSection?: SectionType;
+  chapterNum?: number;
+  lessonOrder?: number;
+  lessonTitle?: string;
+  questionKey?: string;
+}
+
+export interface BookItem {
+  id: string;
+  title: string;
+  description: string;
+  grade: 'bac1' | 'bac2' | 'all';
+  subject: 'js' | 'py' | 'fin' | 'general';
+  category?: string;
+  coverUrl?: string;
+  pdfUrl: string;
+  fileSize?: string;
+  downloadsCount: number;
+  isPublished: boolean;
+  sortOrder: number;
+  createdAt: string;
 }

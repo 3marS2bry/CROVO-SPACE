@@ -323,9 +323,9 @@ test('Ad System evaluates schedules, devices, pages, frequency, and dynamic pric
     }),
     false
   );
-  // Expired -> archived
+  // Expired -> expired
   const after = Date.parse('2026-06-06T00:00:00.000Z');
-  assert.equal(resolveAdEffectiveStatus(ad, after).status, 'archived');
+  assert.equal(resolveAdEffectiveStatus(ad, after).status, 'expired');
 });
 
 test('PUT /api/admin/settings adCenterAction handles drafts, publish, toggle, duplicate, delete, restore, and legacy sync', async () => {

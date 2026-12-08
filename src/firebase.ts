@@ -9,13 +9,11 @@ const app = initializeApp(firebaseConfig);
 
 function createFirestoreDb() {
   try {
-    return initializeFirestore(
-      app,
-      {
-        experimentalAutoDetectLongPolling: true,
-      },
-      firebaseConfig.firestoreDatabaseId
-    );
+    const settings = {
+      experimentalForceLongPolling: true,
+      useFetchStreams: false,
+    } as Parameters<typeof initializeFirestore>[1];
+    return initializeFirestore(app, settings, firebaseConfig.firestoreDatabaseId);
   } catch {
     return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
@@ -33,11 +31,6 @@ export function prewarmGoogleAuth(): void {
   if (typeof window === 'undefined' || authPrewarmed) return;
   authPrewarmed = true;
   void auth.authStateReady().catch(() => {});
-  if (firebaseConfig.authDomain) {
-    const base = `https://${firebaseConfig.authDomain}`;
-    void fetch(`${base}/__/auth/handler`, { mode: 'no-cors', cache: 'force-cache' }).catch(() => {});
-    void fetch(`${base}/__/auth/iframe`, { mode: 'no-cors', cache: 'force-cache' }).catch(() => {});
-  }
 }
 
 export enum OperationType {

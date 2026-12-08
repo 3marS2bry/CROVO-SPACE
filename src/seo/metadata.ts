@@ -81,6 +81,54 @@ export const ROUTE_SEO: Record<AppView, RouteSeoMeta> = {
     indexable: true,
     ogType: 'website',
   },
+  news: {
+    view: 'news',
+    title: 'أخبار وتنبيهات البكالوريا وQUREO | CROVO SPACE',
+    description:
+      'آخر أخبار وتحديثات مكتبة CROVO SPACE، مواعيد المراجعات، والتنبيهات التعليمية العاجلة لطلاب البكالوريا.',
+    keywords: LIBRARY_KEYWORDS,
+    robots: 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1',
+    path: '/news',
+    breadcrumbName: 'الأخبار والتنبيهات',
+    indexable: true,
+    ogType: 'website',
+  },
+  books: {
+    view: 'books',
+    title: 'مكتبة الكتب والمذكرات الدراسية (PDF) | CROVO SPACE',
+    description:
+      'تصفح وحمّل مذكرات وكتب برمجة Java وPython والثقافة المالية PDF لطلاب البكالوريا مصر بمكتبة CROVO SPACE.',
+    keywords: LIBRARY_KEYWORDS,
+    robots: 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1',
+    path: '/books',
+    breadcrumbName: 'مكتبة الكتب والمذكرات',
+    indexable: true,
+    ogType: 'website',
+  },
+  tools: {
+    view: 'tools',
+    title: 'أدوات الطالب المجانية — PDF وآلة حاسبة ومبرمجين | CROVO SPACE',
+    description:
+      '22 أداة مجانية للطلاب والمبرمجين في CROVO SPACE: محرر ودمج وتقسيم وضغط PDF، آلة حاسبة علمية، محول وحدات، مؤقت مذاكرة، وأدوات البرمجة دون رفع ملفاتك.',
+    keywords: LIBRARY_KEYWORDS,
+    robots: 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1',
+    path: '/tools',
+    breadcrumbName: 'أدوات الطالب',
+    indexable: true,
+    ogType: 'website',
+  },
+  idris: {
+    view: 'idris',
+    title: 'إدريس IDRIS — معلم المناهج والبرمجة | CROVO SPACE',
+    description:
+      'اسأل إدريس المعلم الذكي في CROVO SPACE لشرح دروس وأكواد Java وPython والثقافة المالية لطلاب البكالوريا خطوة بخطوة في صفحة محادثة كاملة.',
+    keywords: LIBRARY_KEYWORDS,
+    robots: 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1',
+    path: '/idris',
+    breadcrumbName: 'إدريس IDRIS',
+    indexable: true,
+    ogType: 'website',
+  },
   admin: {
     view: 'admin',
     title: 'لوحة إدارة CROVO SPACE',
@@ -221,13 +269,13 @@ export function buildSchemaGraph(view: AppView, baseOrigin = CANONICAL_ORIGIN): 
       publisher: { '@id': `${base}/#organization` },
       description: meta.description,
     });
-  } else if (view === 'reviews') {
+  } else if (view === 'reviews' || view === 'tools') {
     graph.push({
       '@type': 'CollectionPage',
-      '@id': `${base}/reviews#collection`,
+      '@id': `${canonicalUrl}#collection`,
       name: meta.title,
       description: meta.description,
-      url: `${base}/reviews`,
+      url: canonicalUrl,
       isPartOf: { '@id': `${base}/#website` },
     });
   } else {

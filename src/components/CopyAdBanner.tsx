@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { ArrowLeft, CheckCircle2, Sparkles, X, Zap } from 'lucide-react';
-import type { PublicConfig } from '../utils/api';
+import { api, type PublicConfig } from '../utils/api';
 import {
   type AdUnitConfig,
   getAdCardStyle,
@@ -8,7 +8,14 @@ import {
   sanitizeAdMediaUrl,
 } from '../utils/adSystem';
 import { AdIcon } from './ads/AdIcon';
-import { type AdActionHandlers, AdUnitRenderer, triggerAdCtaLink } from './ads/AdUnitRenderer';
+import {
+  type AdActionHandlers,
+  AdUnitRenderer,
+  isExternalAdLink,
+  triggerAdCtaLink,
+} from './ads/AdUnitRenderer';
+import { getPublishedCurriculumStats } from '../utils/curriculumStats';
+import { BUNDLE_PLATFORMS_PRICE, FULL_PLATFORM_PRICE } from '../config/prices';
 
 interface CopyAdBannerProps {
   isVisible: boolean;
@@ -58,6 +65,11 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
     return () => window.removeEventListener('keydown', handleEsc);
   }, [isVisible, onClose, unit]);
 
+  useEffect(() => {
+    if (!isVisible || isPreview || !unit?.id || config?.competitionMode) return;
+    void api.trackAdEvent(unit.id, 'impression').catch(() => {});
+  }, [isVisible, isPreview, unit?.id, config?.competitionMode]);
+
   if (!isVisible) return null;
   if (!forceTemplateMode && !isPreview && adConfig && !adConfig.enabled) return null;
 
@@ -100,10 +112,10 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
   }
 
   const pricingVars = {
-    qureoOfferPrice: config?.qureoOfferPrice ?? 50,
-    qureoOldPrice: config?.qureoOldPrice ?? 100,
-    bundleOfferPrice: config?.bundleOfferPrice ?? 100,
-    bundleOldPrice: config?.bundleOldPrice ?? 200,
+    qureoOfferPrice: config?.qureoOfferPrice ?? FULL_PLATFORM_PRICE,
+    qureoOldPrice: config?.qureoOldPrice ?? FULL_PLATFORM_PRICE,
+    bundleOfferPrice: config?.bundleOfferPrice ?? BUNDLE_PLATFORMS_PRICE,
+    bundleOldPrice: config?.bundleOldPrice ?? BUNDLE_PLATFORMS_PRICE,
   };
 
   const imageUrl = sanitizeAdMediaUrl(
@@ -113,7 +125,13 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
   const ctaLink = unit?.content.ctaLink || adConfig?.ctaLink || '#tool';
   const closable = unit ? unit.behavior.closable : true;
 
+
+
+  const externalCtaUrl = isExternalAdLink(ctaLink);
   const handleCtaAction = () => {
+    if (!isPreview && unit?.id && !config?.competitionMode) {
+      void api.trackAdEvent(unit.id, 'click').catch(() => {});
+    }
     triggerAdCtaLink(ctaLink, effectiveActions, onClose);
   };
 
@@ -127,6 +145,7 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
     : undefined;
 
   if (templateMode === 'rich_crovo') {
+    const curriculumStats = getPublishedCurriculumStats();
     const title = renderDynamicAdText(
       unit?.content.title || adConfig?.title || 'لسه بتضيع ساعات في حل المنصات؟',
       pricingVars
@@ -138,7 +157,7 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
       pricingVars
     );
     const priceText = renderDynamicAdText(
-      unit?.content.priceText || adConfig?.priceText || 'عرض الأداة بسعر 50 جنيه فقط.',
+      unit?.content.priceText || adConfig?.priceText || `عرض الأداة بسعر ${FULL_PLATFORM_PRICE} جنيه فقط.`,
       pricingVars
     );
     const ctaText = renderDynamicAdText(
@@ -147,7 +166,7 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
     );
     const description = renderDynamicAdText(
       unit?.content.description ||
-        'مكتبة حلول تعليمية منظمة تضم 87 فصلًا وأكثر من 600 سؤال في البرمجة والثقافة المالية، بالإضافة إلى أداة تساعدك على إنجاز المهام التعليمية بسرعة وكفاءة.',
+        `مكتبة حلول تعليمية منظمة تضم ${curriculumStats.chaptersLabel} و${curriculumStats.questionsLabel} في البرمجة والثقافة المالية، بالإضافة إلى أداة تساعدك على إنجاز المهام التعليمية بسرعة وكفاءة.`,
       pricingVars
     );
 
@@ -192,6 +211,8 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
                 <img
                   src={imageUrl}
                   alt="CROVO SPACE"
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-36 sm:h-40 object-cover rounded-xl"
                 />
               </div>
@@ -249,23 +270,50 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
           </div>
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-            <button
-              type="button"
-              data-testid="rich-ad-primary-cta"
-              onClick={handleCtaAction}
-              style={
-                unit?.design
-                  ? {
-                      backgroundColor: unit.design.ctaBgColor,
-                      color: unit.design.ctaTextColor,
-                    }
-                  : undefined
-              }
-              className="clay-apple-blue flex-1 py-3 px-4 rounded-2xl text-xs sm:text-sm font-black shadow-md font-ios flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <span>{ctaText}</span>
-              <ArrowLeft className="w-4 h-4" />
-            </button>
+            {externalCtaUrl ? (
+              <a
+                href={externalCtaUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="rich-ad-primary-cta"
+                onClick={() => {
+                  if (!isPreview && unit?.id && !config?.competitionMode) {
+                    void api.trackAdEvent(unit.id, 'click').catch(() => {});
+                  }
+                  onClose();
+                }}
+                style={
+                  unit?.design
+                    ? {
+                        backgroundColor: unit.design.ctaBgColor,
+                        color: unit.design.ctaTextColor,
+                      }
+                    : undefined
+                }
+                className="clay-apple-blue flex-1 py-3 px-4 rounded-2xl text-xs sm:text-sm font-black shadow-md font-ios flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <span>{ctaText}</span>
+                <ArrowLeft className="w-4 h-4" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                data-testid="rich-ad-primary-cta"
+                onClick={handleCtaAction}
+                style={
+                  unit?.design
+                    ? {
+                        backgroundColor: unit.design.ctaBgColor,
+                        color: unit.design.ctaTextColor,
+                      }
+                    : undefined
+                }
+                className="clay-apple-blue flex-1 py-3 px-4 rounded-2xl text-xs sm:text-sm font-black shadow-md font-ios flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <span>{ctaText}</span>
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+            )}
 
             {closable && (
               <button
@@ -292,7 +340,7 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
     pricingVars
   );
   const priceText = renderDynamicAdText(
-    unit?.content.priceText || adConfig?.priceText || 'حل المنصة بالكامل بـ50 جنيه فقط',
+    unit?.content.priceText || adConfig?.priceText || `حل المنصة بالكامل بـ${FULL_PLATFORM_PRICE} جنيه فقط`,
     pricingVars
   );
   const ctaText = renderDynamicAdText(
@@ -373,14 +421,32 @@ export const CopyAdBanner: React.FC<CopyAdBannerProps> = ({
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-          <button
-            type="button"
-            onClick={handleCtaAction}
-            className="clay-purple-soft flex-1 py-3 px-4 rounded-2xl text-xs sm:text-sm font-black shadow-md font-ios flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <span>{ctaText}</span>
-            <ArrowLeft className="w-4 h-4" />
-          </button>
+          {externalCtaUrl ? (
+            <a
+              href={externalCtaUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => {
+                if (!isPreview && unit?.id && !config?.competitionMode) {
+                  void api.trackAdEvent(unit.id, 'click').catch(() => {});
+                }
+                onClose();
+              }}
+              className="clay-purple-soft flex-1 py-3 px-4 rounded-2xl text-xs sm:text-sm font-black shadow-md font-ios flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <span>{ctaText}</span>
+              <ArrowLeft className="w-4 h-4" />
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={handleCtaAction}
+              className="clay-purple-soft flex-1 py-3 px-4 rounded-2xl text-xs sm:text-sm font-black shadow-md font-ios flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <span>{ctaText}</span>
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
 
           <button
             type="button"

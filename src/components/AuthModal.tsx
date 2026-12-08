@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Lock, Mail, Sparkles, User, X } from 'lucide-react';
+import { Eye, EyeOff, Lock, Mail, Sparkles, User, X } from 'lucide-react';
 import { api } from '../utils/api';
 import {
   getFirebaseIdToken,
@@ -38,6 +38,7 @@ export const AuthModal: React.FC = () => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [grade, setGrade] = useState<'bac1' | 'bac2'>('bac1');
   const [busy, setBusy] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
@@ -71,7 +72,7 @@ export const AuthModal: React.FC = () => {
       setError(
         err instanceof Error
           ? err.message
-          : 'تعذر تسجيل الدخول عبر Google، تأكد من السماح للنوافذ المنبثقة.'
+          : 'تعذر تسجيل الدخول عبر حساب Google. تأكد من السماح للنوافذ المنبثقة وأعد المحاولة.'
       );
     } finally {
       setGoogleBusy(false);
@@ -102,12 +103,16 @@ export const AuthModal: React.FC = () => {
           finalUser = synced.user;
         }
       } catch {
-        // Keep Firebase-authenticated user active even during temporary Firestore quota outages
+        // Keep Firebase authenticated user active even during network outages
       }
       setPassword('');
       consumePendingAction(finalUser);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر إتمام العملية.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'حدث خطأ أثناء إتمام العملية. تأكد من صحة البيانات وأعد المحاولة.'
+      );
     } finally {
       setBusy(false);
     }
@@ -129,7 +134,7 @@ export const AuthModal: React.FC = () => {
           type="button"
           onClick={closeAuthModal}
           aria-label="إغلاق"
-          className="absolute top-4 left-4 w-8 h-8 rounded-full clay-btn flex items-center justify-center text-slate-500 hover:text-rose-600"
+          className="absolute top-4 left-4 w-8 h-8 rounded-full clay-btn flex items-center justify-center text-slate-500 hover:text-rose-600 cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -148,7 +153,7 @@ export const AuthModal: React.FC = () => {
             </p>
           )}
           <p className="mt-1 text-xs text-slate-600 font-ios">
-            سجّل دخولك بنقرة واحدة بحساب Google عشان تعليقاتك وطلباتك وإعجاباتك تفضل محفوظة معاك على طول.
+            احفظ تعليقاتك، إعجاباتك وطلباتك بشكل دائم لتسهيل متابعة دراستك.
           </p>
         </div>
 
@@ -161,7 +166,7 @@ export const AuthModal: React.FC = () => {
               setMode('register');
               setError(null);
             }}
-            className={`py-2 rounded-full text-xs font-bold font-ios transition-all ${
+            className={`py-2 rounded-full text-xs font-bold font-ios transition-all cursor-pointer ${
               mode === 'register' ? 'clay-pill-active' : 'text-slate-600'
             }`}
           >
@@ -174,7 +179,7 @@ export const AuthModal: React.FC = () => {
               setMode('login');
               setError(null);
             }}
-            className={`py-2 rounded-full text-xs font-bold font-ios transition-all ${
+            className={`py-2 rounded-full text-xs font-bold font-ios transition-all cursor-pointer ${
               mode === 'login' ? 'clay-pill-active' : 'text-slate-600'
             }`}
           >
@@ -185,20 +190,20 @@ export const AuthModal: React.FC = () => {
         {error && (
           <div
             data-testid="auth-error-box"
-            className="mb-3 p-2.5 rounded-xl clay-inset text-xs font-bold text-rose-600 font-ios leading-relaxed"
+            className="mb-3 p-2.5 rounded-xl clay-inset text-xs font-bold text-rose-700 bg-rose-50/80 border border-rose-200 font-ios leading-relaxed"
           >
             {error}
           </div>
         )}
 
         {mode === 'register' && (
-          <div className="mb-3 text-xs font-ios">
-            <label className="block font-bold text-slate-700 mb-1">الصف الدراسي</label>
+          <div className="mb-3 text-xs font-ios space-y-1">
+            <label className="block font-bold text-slate-700">الصف الدراسي</label>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setGrade('bac1')}
-                className={`py-2 rounded-xl font-bold ${
+                className={`py-2 rounded-xl font-bold cursor-pointer transition-all ${
                   grade === 'bac1' ? 'clay-pill-active' : 'clay-inset text-slate-600'
                 }`}
               >
@@ -207,7 +212,7 @@ export const AuthModal: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setGrade('bac2')}
-                className={`py-2 rounded-xl font-bold ${
+                className={`py-2 rounded-xl font-bold cursor-pointer transition-all ${
                   grade === 'bac2' ? 'clay-pill-active' : 'clay-inset text-slate-600'
                 }`}
               >
@@ -217,12 +222,13 @@ export const AuthModal: React.FC = () => {
           </div>
         )}
 
+        {/* Google One-Tap Quick Login */}
         <button
           type="button"
           data-testid="auth-google-btn"
           disabled={googleBusy || busy}
           onClick={handleGoogleLogin}
-          className="w-full py-3 px-4 rounded-2xl bg-white hover:bg-slate-50 border border-indigo-200 shadow-md flex items-center justify-center gap-2.5 text-xs sm:text-sm font-black text-slate-900 font-ios transition-all disabled:opacity-60 active:scale-[0.99]"
+          className="w-full py-3 px-4 rounded-2xl bg-white hover:bg-slate-50 border border-indigo-200 shadow-md flex items-center justify-center gap-2.5 text-xs sm:text-sm font-black text-slate-900 font-ios transition-all disabled:opacity-60 active:scale-[0.99] cursor-pointer"
         >
           <GoogleMark />
           <span>
@@ -240,7 +246,7 @@ export const AuthModal: React.FC = () => {
               setShowEmailForm((prev) => !prev);
               setError(null);
             }}
-            className="px-3 py-1 bg-[#EEF2F7] text-[10px] font-bold text-slate-600 hover:text-indigo-700 font-ios whitespace-nowrap rounded-full"
+            className="px-3 py-1 bg-[#EEF2F7] text-[10px] font-bold text-slate-600 hover:text-indigo-700 font-ios whitespace-nowrap rounded-full cursor-pointer"
           >
             {showEmailForm ? 'إخفاء الدخول بالبريد الإلكتروني ▲' : 'أو الدخول بالبريد الإلكتروني وكلمة المرور ▼'}
           </button>
@@ -257,11 +263,12 @@ export const AuthModal: React.FC = () => {
                     type="text"
                     required
                     minLength={2}
+                    autoComplete="name"
                     data-testid="auth-name-input"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="مثال: عمر صبري"
-                    className="w-full pr-9 pl-3 py-2.5 rounded-xl clay-inset border-none outline-none font-semibold"
+                    className="w-full pr-9 pl-3 py-2.5 rounded-xl clay-inset border-none outline-none font-semibold text-slate-900"
                   />
                   <User className="w-4 h-4 text-indigo-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 </div>
@@ -275,11 +282,12 @@ export const AuthModal: React.FC = () => {
                   type="email"
                   required
                   dir="ltr"
+                  autoComplete="email"
                   data-testid="auth-email-input"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@example.com"
-                  className="w-full pr-9 pl-3 py-2.5 rounded-xl clay-inset border-none outline-none font-mono text-left"
+                  className="w-full pr-9 pl-3 py-2.5 rounded-xl clay-inset border-none outline-none font-mono text-left text-slate-900"
                 />
                 <Mail className="w-4 h-4 text-indigo-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
@@ -289,17 +297,26 @@ export const AuthModal: React.FC = () => {
               <label className="block font-bold text-slate-700 mb-1">كلمة المرور</label>
               <div className="relative">
                 <input
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
                   dir="ltr"
+                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                   data-testid="auth-password-input"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full pr-9 pl-3 py-2.5 rounded-xl clay-inset border-none outline-none font-mono text-left"
+                  className="w-full pr-9 pl-10 py-2.5 rounded-xl clay-inset border-none outline-none font-mono text-left text-slate-900"
                 />
                 <Lock className="w-4 h-4 text-indigo-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-indigo-600 cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
 
@@ -307,7 +324,7 @@ export const AuthModal: React.FC = () => {
               type="submit"
               disabled={busy || googleBusy}
               data-testid="auth-submit-btn"
-              className="w-full clay-apple-blue py-3 rounded-2xl text-sm font-black text-white shadow-md disabled:opacity-60 mt-2"
+              className="w-full clay-apple-blue py-3 rounded-2xl text-sm font-black text-white shadow-md disabled:opacity-60 mt-2 cursor-pointer"
             >
               {busy
                 ? 'جاري التنفيذ...'

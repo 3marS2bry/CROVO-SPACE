@@ -1,8 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
+  BookMarked,
+  BookOpen,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  ClipboardCheck,
   Flame,
   Layers,
   Search,
@@ -12,7 +17,13 @@ import {
 import { WhatsAppIcon } from './SocialIcons';
 import { Chapter, AcademicGrade, SectionType } from '../types';
 import { QuestionCard } from './QuestionCard';
+import { CurriculumExerciseCard } from './CurriculumExerciseCard';
+import { CurriculumResourcesPanel } from './CurriculumResourcesPanel';
+import type { IdrisContextPayload } from './IdrisTutorModal';
 import { ChapterSidebar } from './ChapterSidebar';
+import { CommentsSection } from './CommentsSection';
+import { enrichSharedJavaChapters } from '../data/qureoJavaSharedAr';
+import { getPublishedCurriculumStats } from '../utils/curriculumStats';
 import { api, QuestionStatsResponse } from '../utils/api';
 import {
   fetchQuestionStatsCloud,
@@ -29,6 +40,17 @@ import {
   filterAndSortLibraryQuestions,
   getLibrarySectionTotals,
 } from '../utils/rules';
+import {
+  LibraryContentMode,
+  buildChapterDeduplicatedLessons,
+  buildOrderedReviewFeed,
+  getItemKindMeta,
+  getVisibleReviewQuestionCount,
+  hasSharedArabicCurriculum,
+  isChapterLegacyQsHidden,
+  searchSharedJavaCatalog,
+} from '../utils/sharedCurriculumView';
+import { recordDailyActivity } from '../utils/streak';
 
 interface SolutionsLibraryProps {
   chapters: Chapter[];
@@ -42,6 +64,8 @@ interface SolutionsLibraryProps {
   onCopyTrigger?: () => void;
   onOpenToolDetails: () => void;
   onOpenSubscription: () => void;
+  onAskIdris?: (ctx: IdrisContextPayload) => void;
+  competitionMode?: boolean;
 }
 
 export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
@@ -56,17 +80,36 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
   onCopyTrigger,
   onOpenToolDetails,
   onOpenSubscription,
+  onAskIdris,
+  competitionMode = false,
 }) => {
   const [currentChapterIdx, setCurrentChapterIdx] = useState(0);
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [questionSearch, setQuestionSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [searchAllChapters, setSearchAllChapters] = useState(false);
+  const [contentMode, setContentMode] = useState<LibraryContentMode>('all');
+  const [expandedLessons, setExpandedLessons] = useState<Record<number, boolean>>({});
   const [isOpenMobile, setIsOpenMobile] = useState(false);
   const [isQuickGridOpen, setIsQuickGridOpen] = useState(false);
+  const [isResourcesOpen, setIsResourcesOpen] = useState(false);
   const [levelBtnBurst, setLevelBtnBurst] = useState(false);
   const lastLoggedLevelRef = useRef<string>('');
   const lastLoggedSearchRef = useRef<string>('');
+
+  const publishedStats = useMemo(() => getPublishedCurriculumStats(), []);
+  const gradeLabel = academicGrade === 'bac1' ? 'أولى بكالوريا' : 'تانية بكالوريا';
+  const subjectLabel =
+    activeSection === 'js'
+      ? 'Java (QUREO)'
+      : activeSection === 'py'
+      ? 'Python (QUREO)'
+      : 'الثقافة المالية';
+
+  const resolvedChapters = useMemo(
+    () => (activeSection === 'js' ? enrichSharedJavaChapters(chapters) : chapters),
+    [chapters, activeSection]
+  );
 
   // Debounce search input by 180ms for silky responsiveness across 600+ questions
   useEffect(() => {
@@ -139,8 +182,8 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
     return () => window.clearTimeout(timer);
   }, [academicGrade, activeSection]);
 
-  const safeIdx = currentChapterIdx >= chapters.length ? 0 : currentChapterIdx;
-  const currentChapter = chapters[safeIdx] || chapters[0];
+  const safeIdx = currentChapterIdx >= resolvedChapters.length ? 0 : currentChapterIdx;
+  const currentChapter = resolvedChapters[safeIdx] || resolvedChapters[0];
 
   // Track real level view cleanly without duplicate spam
   useEffect(() => {
@@ -157,23 +200,62 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
     }
   }, [academicGrade, activeSection, currentChapter]);
 
-  const sectionTotals = useMemo(() => getLibrarySectionTotals(chapters), [chapters]);
+  const sectionTotals = useMemo(() => getLibrarySectionTotals(resolvedChapters), [resolvedChapters]);
 
-  const totalQs = currentChapter ? currentChapter.qs.length : 0;
+  const isSharedLevel = useMemo(
+    () => hasSharedArabicCurriculum(currentChapter, activeSection),
+    [currentChapter, activeSection]
+  );
+
+  const lessonView = useMemo(() => {
+    if (!currentChapter || !isSharedLevel) {
+      return { lessons: [], totalExercises: 0 };
+    }
+    return buildChapterDeduplicatedLessons(currentChapter, debouncedSearch);
+  }, [currentChapter, isSharedLevel, debouncedSearch]);
+
+  const reviewFeed = useMemo(() => {
+    if (!currentChapter || !isSharedLevel) {
+      return null;
+    }
+    return buildOrderedReviewFeed({
+      ch: currentChapter,
+      grade: academicGrade,
+      section: activeSection,
+      chapterIdx: safeIdx,
+      copyCounts: stats.copyCounts,
+      completedQuestions,
+      searchQuery: debouncedSearch,
+    });
+  }, [
+    currentChapter,
+    isSharedLevel,
+    academicGrade,
+    activeSection,
+    safeIdx,
+    stats.copyCounts,
+    completedQuestions,
+    debouncedSearch,
+  ]);
+
+  const rawQsLen = currentChapter ? currentChapter.qs.length : 0;
+  const legacyHidden = isChapterLegacyQsHidden(currentChapter, activeSection);
+  const totalQs = currentChapter ? getVisibleReviewQuestionCount(currentChapter, activeSection) : 0;
   let solvedCount = 0;
   if (currentChapter) {
-    for (let q = 0; q < totalQs; q++) {
+    for (let q = 0; q < rawQsLen; q++) {
       if (completedQuestions[buildQuestionKey(academicGrade, activeSection, safeIdx, q)]) {
         solvedCount++;
       }
     }
   }
-  const chapterProgress = totalQs > 0 ? Math.round((solvedCount / totalQs) * 100) : 0;
+  const progressDenom = legacyHidden ? Math.max(totalQs, rawQsLen) : rawQsLen;
+  const chapterProgress = progressDenom > 0 ? Math.min(100, Math.round((solvedCount / progressDenom) * 100)) : 0;
 
   const displayedQuestions = useMemo(
     () =>
       filterAndSortLibraryQuestions({
-        chapters,
+        chapters: resolvedChapters,
         grade: academicGrade,
         section: activeSection,
         activeChapterIdx: safeIdx,
@@ -185,7 +267,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
         completedQuestions,
       }),
     [
-      chapters,
+      resolvedChapters,
       academicGrade,
       activeSection,
       safeIdx,
@@ -196,11 +278,24 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
     ]
   );
 
+  const crossLevelJavaHits = useMemo(() => {
+    if (!searchAllChapters || activeSection !== 'js' || !debouncedSearch.trim()) {
+      return [];
+    }
+    return searchSharedJavaCatalog({
+      chapters: resolvedChapters,
+      searchQuery: debouncedSearch,
+      limit: 50,
+    });
+  }, [searchAllChapters, activeSection, debouncedSearch, resolvedChapters]);
+
+  const totalCrossSearchCount = displayedQuestions.length + crossLevelJavaHits.length;
+
   // Track real search term & zero-result analytics after debounce
   useEffect(() => {
     const clean = debouncedSearch.trim();
     if (clean.length < 2) return;
-    const searchSig = `${academicGrade}:${activeSection}:${clean}:${displayedQuestions.length}`;
+    const searchSig = `${academicGrade}:${activeSection}:${clean}:${totalCrossSearchCount}`;
     if (lastLoggedSearchRef.current === searchSig) return;
     lastLoggedSearchRef.current = searchSig;
     api.trackEvent({
@@ -208,9 +303,9 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
       grade: academicGrade,
       section: activeSection,
       query: clean,
-      resultsCount: displayedQuestions.length,
+      resultsCount: totalCrossSearchCount,
     });
-  }, [debouncedSearch, displayedQuestions.length, academicGrade, activeSection]);
+  }, [debouncedSearch, totalCrossSearchCount, academicGrade, activeSection]);
 
   const scrollToActiveChapter = () => {
     window.setTimeout(() => {
@@ -225,8 +320,32 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
 
   const handleChapterNav = (newIdx: number) => {
     setCurrentChapterIdx(newIdx);
+    setExpandedLessons({});
     setIsQuickGridOpen(false);
     scrollToActiveChapter();
+  };
+
+  const toggleLessonExpanded = (order: number) => {
+    setExpandedLessons((prev) => ({
+      ...prev,
+      [order]: !prev[order],
+    }));
+  };
+
+  const areAllLessonsExpanded =
+    lessonView.lessons.length > 0 &&
+    lessonView.lessons.every((l) => Boolean(expandedLessons[l.order]));
+
+  const toggleExpandAllLessons = () => {
+    if (areAllLessonsExpanded) {
+      setExpandedLessons({});
+      return;
+    }
+    const next: Record<number, boolean> = {};
+    for (const l of lessonView.lessons) {
+      next[l.order] = true;
+    }
+    setExpandedLessons(next);
   };
 
   const handleOpenLevelSelector = () => {
@@ -257,6 +376,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
       if (onCopyTrigger) {
         onCopyTrigger();
       }
+      recordDailyActivity();
 
       try {
         const saved = await api.recordQuestionCopy({
@@ -360,6 +480,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
               onClick={() => {
                 onSelectGrade('bac1');
                 setCurrentChapterIdx(0);
+                setExpandedLessons({});
               }}
               className={`flex-1 md:flex-initial px-3 sm:px-5 py-2 rounded-full text-xs sm:text-sm font-bold font-decorative transition-transform duration-150 flex items-center justify-center gap-1.5 ${
                 academicGrade === 'bac1'
@@ -373,7 +494,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                   academicGrade === 'bac1' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-300/60 text-slate-600'
                 }`}
               >
-                (42)
+                ({publishedStats.bac1JavaChapters})
               </span>
             </button>
 
@@ -383,6 +504,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
               onClick={() => {
                 onSelectGrade('bac2');
                 setCurrentChapterIdx(0);
+                setExpandedLessons({});
               }}
               className={`flex-1 md:flex-initial px-3 sm:px-5 py-2 rounded-full text-xs sm:text-sm font-bold font-decorative transition-transform duration-150 flex items-center justify-center gap-1.5 ${
                 academicGrade === 'bac2'
@@ -396,7 +518,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                   academicGrade === 'bac2' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-300/60 text-slate-600'
                 }`}
               >
-                (54+)
+                ({publishedStats.bac2JavaChapters}+)
               </span>
             </button>
           </div>
@@ -416,6 +538,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                 onClick={() => {
                   onSelectSection('js');
                   setCurrentChapterIdx(0);
+                  setExpandedLessons({});
                 }}
                 className={`py-1.5 px-2.5 rounded-full text-xs font-bold transition-transform duration-150 font-ios text-center ${
                   activeSection === 'js'
@@ -423,7 +546,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                     : 'text-slate-600 hover:text-indigo-600'
                 }`}
               >
-                جافا (54 مستوى)
+                جافا ({publishedStats.bac2JavaChapters} مستوى)
               </button>
 
               <button
@@ -439,7 +562,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                     : 'text-slate-600 hover:text-indigo-600'
                 }`}
               >
-                بايثون (25)
+                بايثون ({publishedStats.bac2PythonChapters})
               </button>
 
               <button
@@ -455,7 +578,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                     : 'text-slate-600 hover:text-indigo-600'
                 }`}
               >
-                المالية (8)
+                المالية ({publishedStats.bac2FinancialChapters})
               </button>
             </div>
           </div>
@@ -488,22 +611,54 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                 </button>
 
                 <div className="min-w-0">
-                  <h2 className="text-sm sm:text-xl font-black font-ios text-slate-900 truncate">
-                    حلول {levelUnitLabel} {currentChapter?.num || 1} ({totalQs} أسئلة)
-                  </h2>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h2
+                      data-testid="active-level-title"
+                      className="text-sm sm:text-xl font-black font-ios text-slate-900 truncate"
+                    >
+                      {activeSection === 'js' && currentChapter?.title
+                        ? `المستوى ${currentChapter.num}: ${currentChapter.title}`
+                        : `حلول ${levelUnitLabel} ${currentChapter?.num || 1} (${totalQs} أسئلة)`}
+                    </h2>
+                    {isSharedLevel && currentChapter?.chapterKind && (
+                      <span
+                        className={`text-[10px] font-bold font-decorative px-2 py-0.5 rounded-lg ${
+                          currentChapter.chapterKind === 'comprehension_check'
+                            ? 'bg-amber-100/90 text-amber-800 border border-amber-200/80'
+                            : 'bg-indigo-100/90 text-indigo-700 border border-indigo-200/80'
+                        }`}
+                      >
+                        {currentChapter.chapterKind === 'comprehension_check'
+                          ? 'مراجعة فهم'
+                          : `${currentChapter.lessons?.length || 0} دروس`}
+                      </span>
+                    )}
+                  </div>
                   <span className="text-[11px] text-indigo-600 font-bold font-decorative block truncate">
                     {getSectionTitle()}
                   </span>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 w-full sm:w-auto justify-between sm:justify-end">
-                <div className="flex items-center gap-1 px-2.5 py-1 rounded-full clay-inset text-[11px] font-bold text-slate-700 font-ios">
-                  <span>إنجاز:</span>
-                  <span className="text-indigo-700 font-mono">
-                    {solvedCount}/{totalQs}
-                  </span>
-                  <span className="text-indigo-600 font-mono">({chapterProgress}%)</span>
+              <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto justify-between sm:justify-end">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="open-study-guides-btn"
+                    onClick={() => setIsResourcesOpen(true)}
+                    className="clay-btn px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold text-indigo-700 hover:text-indigo-800 flex items-center gap-1.5 font-ios cursor-pointer min-h-[34px]"
+                  >
+                    <BookMarked className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span>الكتب والمذكرات</span>
+                  </button>
+
+                  <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-full clay-inset text-[11px] font-bold text-slate-700 font-ios">
+                    <span>إنجاز:</span>
+                    <span className="text-indigo-700 font-mono">
+                      {solvedCount}/{totalQs}
+                    </span>
+                    <span className="text-indigo-600 font-mono">({chapterProgress}%)</span>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1">
@@ -512,17 +667,17 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                     disabled={safeIdx === 0}
                     onClick={() => handleChapterNav(Math.max(0, safeIdx - 1))}
                     aria-label="المستوى السابق"
-                    className="clay-btn p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl text-xs font-bold text-slate-700 disabled:opacity-40 flex items-center gap-0.5 font-ios"
+                    className="clay-btn p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl text-xs font-bold text-slate-700 disabled:opacity-40 flex items-center gap-0.5 font-ios cursor-pointer"
                   >
                     <ChevronRight className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">السابق</span>
                   </button>
                   <button
                     type="button"
-                    disabled={safeIdx >= chapters.length - 1}
-                    onClick={() => handleChapterNav(Math.min(Math.max(0, chapters.length - 1), safeIdx + 1))}
+                    disabled={safeIdx >= resolvedChapters.length - 1}
+                    onClick={() => handleChapterNav(Math.min(Math.max(0, resolvedChapters.length - 1), safeIdx + 1))}
                     aria-label="المستوى القادم"
-                    className="clay-btn p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl text-xs font-bold text-slate-700 disabled:opacity-40 flex items-center gap-0.5 font-ios"
+                    className="clay-btn p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl text-xs font-bold text-slate-700 disabled:opacity-40 flex items-center gap-0.5 font-ios cursor-pointer"
                   >
                     <span className="hidden sm:inline">التالي</span>
                     <ChevronLeft className="w-3.5 h-3.5" />
@@ -534,20 +689,34 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
             {isQuickGridOpen && (
               <div
                 data-testid="desktop-quick-level-grid"
-                className="clay-inset p-3 rounded-2xl grid grid-cols-6 sm:grid-cols-9 gap-1.5 max-h-56 overflow-y-auto"
+                className={`clay-inset p-3 rounded-2xl gap-1.5 max-h-64 overflow-y-auto ${
+                  activeSection === 'js'
+                    ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4'
+                    : 'grid grid-cols-6 sm:grid-cols-9'
+                }`}
               >
-                {chapters.map((ch, idx) => (
+                {resolvedChapters.map((ch, idx) => (
                   <button
                     key={ch.num}
                     type="button"
                     onClick={() => handleChapterNav(idx)}
-                    className={`py-1.5 rounded-full text-xs font-mono font-bold transition-transform ${
+                    title={ch.title || `${levelUnitLabel} ${ch.num}`}
+                    className={`py-1.5 px-2.5 rounded-2xl text-xs font-bold transition-transform text-right truncate ${
                       idx === safeIdx
                         ? 'clay-pill-active'
                         : 'clay-btn text-slate-700 hover:text-indigo-600'
                     }`}
                   >
-                    {ch.num}
+                    {activeSection === 'js' ? (
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono shrink-0">{ch.num}.</span>
+                        <span className="font-ios truncate">
+                          {ch.title || `المستوى ${ch.num}`}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="font-mono">{ch.num}</span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -569,7 +738,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                   data-testid="question-search-input"
                   value={questionSearch}
                   onChange={(e) => setQuestionSearch(e.target.value)}
-                  placeholder="ابحث عن أي سؤال، كود، أو رقم مستوى..."
+                  placeholder="ابحث عن أي سؤال، درس، كود، أو رقم مستوى..."
                   className="w-full pl-9 pr-9 py-2 rounded-full text-xs font-semibold text-slate-800 clay-inset border-none outline-none placeholder:text-slate-400 font-ios"
                 />
                 <Search className="w-3.5 h-3.5 absolute right-3.5 top-1/2 -translate-y-1/2 text-indigo-400 pointer-events-none" />
@@ -610,20 +779,332 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Content Mode Tabs (Lessons vs Review/Exam) for Shared Java 1-42 */}
+            {isSharedLevel && !(searchAllChapters && debouncedSearch.trim()) && reviewFeed && (
+              <div
+                data-testid="shared-content-mode-tabs"
+                className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200/60"
+              >
+                <div className="clay-pill-track flex items-center gap-1 p-1 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    data-testid="mode-all-btn"
+                    onClick={() => setContentMode('all')}
+                    className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-full text-xs font-bold font-ios transition-transform ${
+                      contentMode === 'all' ? 'clay-pill-active' : 'text-slate-600 hover:text-indigo-600'
+                    }`}
+                  >
+                    الكل
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mode-lessons-btn"
+                    onClick={() => setContentMode('lessons')}
+                    className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-full text-xs font-bold font-ios transition-transform flex items-center justify-center gap-1 ${
+                      contentMode === 'lessons' ? 'clay-pill-active' : 'text-slate-600 hover:text-indigo-600'
+                    }`}
+                  >
+                    <span>الدروس</span>
+                    <span className="text-[10px] font-mono opacity-80">({lessonView.lessons.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mode-reviews-btn"
+                    onClick={() => setContentMode('reviews')}
+                    className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-full text-xs font-bold font-ios transition-transform flex items-center justify-center gap-1 ${
+                      contentMode === 'reviews' ? 'clay-pill-active' : 'text-slate-600 hover:text-indigo-600'
+                    }`}
+                  >
+                    <span>{reviewFeed.sectionKind === 'exam' ? 'الاختبار' : 'المراجعة'}</span>
+                    <span className="text-[10px] font-mono opacity-80">
+                      ({reviewFeed.primaryItems.length})
+                    </span>
+                  </button>
+                </div>
+
+                <span className="text-[11px] text-slate-500 font-ios">
+                  {lessonView.totalExercises} تمرين بالدروس · {reviewFeed.primaryItems.length}{' '}
+                  {reviewFeed.sectionKind === 'exam' ? 'أسئلة اختبار' : 'أسئلة مراجعة'}
+                </span>
+              </div>
+            )}
           </div>
 
-          {/* 3. Direct Questions List */}
+          {/* 3. Direct Questions & Lessons List */}
           <div id="questions-list-top" className="flex flex-col gap-3 sm:gap-3.5 min-h-[260px]">
-            {loadingChapters && chapters.length === 0 ? (
+            {loadingChapters && resolvedChapters.length === 0 ? (
               <div className="space-y-3">
                 {[1, 2, 3].map((k) => (
                   <div key={k} className="clay-card p-5 h-36 animate-pulse bg-white/70" />
                 ))}
               </div>
-            ) : displayedQuestions.length === 0 ? (
+            ) : isSharedLevel && !(searchAllChapters && debouncedSearch.trim()) && reviewFeed ? (
+              <>
+                {lessonView.lessons.length === 0 &&
+                reviewFeed.primaryItems.length === 0 ? (
+                  <div className="clay-card p-6 text-center space-y-2">
+                    <p className="text-sm font-bold font-ios text-slate-700">
+                      مفيش دروس أو أسئلة مطابقة لبحثك في المستوى ده.
+                    </p>
+                    <div className="flex items-center justify-center gap-2">
+                      {debouncedSearch.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchAllChapters(true)}
+                          className="clay-purple-soft px-3.5 py-1.5 rounded-full text-xs font-bold font-ios"
+                        >
+                          ابحث في المادة كلها
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuestionSearch('');
+                          setDebouncedSearch('');
+                        }}
+                        className="clay-btn px-3.5 py-1.5 rounded-full text-xs font-bold text-slate-700 font-ios"
+                      >
+                        إظهار كل المحتوى
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {/* A. Official Lessons Section (1..N in official order) */}
+                    {(contentMode === 'all' || contentMode === 'lessons') &&
+                      lessonView.lessons.length > 0 && (
+                        <div data-testid="level-lessons-section" className="space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                            <div className="flex items-center gap-2">
+                              <div className="w-7 h-7 rounded-xl clay-inset flex items-center justify-center text-indigo-600">
+                                <BookOpen className="w-3.5 h-3.5" />
+                              </div>
+                              <h3 className="text-xs sm:text-sm font-black font-decorative text-slate-900">
+                                دروس المستوى الرسمية ({lessonView.lessons.length})
+                              </h3>
+                            </div>
+
+                            {lessonView.lessons.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={toggleExpandAllLessons}
+                                className="clay-btn px-3 py-1 rounded-full text-[11px] font-bold text-indigo-700 font-ios"
+                              >
+                                {areAllLessonsExpanded ? 'طي كل الدروس' : 'فتح كل الدروس'}
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="space-y-2.5">
+                            {lessonView.lessons.map((lesson) => {
+                              const lessonMeta = getItemKindMeta(lesson.kind);
+                              const isExpanded =
+                                Boolean(debouncedSearch.trim()) ||
+                                Boolean(expandedLessons[lesson.order]) ||
+                                (contentMode === 'lessons' &&
+                                  Object.keys(expandedLessons).length === 0 &&
+                                  lesson.order === lessonView.lessons[0]?.order);
+
+                              return (
+                                <div
+                                  key={`${currentChapter?.num}-lesson-${lesson.order}`}
+                                  data-testid={`lesson-block-${currentChapter?.num}-${lesson.order}`}
+                                  className="clay-card p-3 sm:p-4 border border-white/85 space-y-2.5 text-right"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleLessonExpanded(lesson.order)}
+                                    className="w-full flex items-center justify-between gap-2.5 text-right"
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <span className="w-7 h-7 rounded-xl clay-inset text-indigo-700 font-mono text-xs font-black flex items-center justify-center shrink-0">
+                                        {lesson.order}
+                                      </span>
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span
+                                            className={`text-[10px] font-bold font-decorative px-2 py-0.5 rounded-lg ${lessonMeta.badgeClass}`}
+                                          >
+                                            {lessonMeta.label}
+                                          </span>
+                                          <span className="text-[11px] font-bold text-slate-900 font-ios truncate">
+                                            {lesson.title}
+                                          </span>
+                                        </div>
+                                        <span className="text-[10px] text-slate-500 font-ios block mt-0.5">
+                                          {lesson.exercises.length} تمارين وأسئلة
+                                        </span>
+                                      </div>
+                                    </div>
+
+                                    <div className="p-1.5 rounded-lg clay-btn text-slate-500 shrink-0">
+                                      {isExpanded ? (
+                                        <ChevronUp className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <ChevronDown className="w-3.5 h-3.5" />
+                                      )}
+                                    </div>
+                                  </button>
+
+                                  {isExpanded && lesson.exercises.length > 0 && (
+                                    <div className="pt-2 border-t border-slate-200/70 space-y-2.5">
+                                      {lesson.exercises.map((ex, exIdx) => (
+                                        <CurriculumExerciseCard
+                                          key={`${currentChapter?.num}-l${lesson.order}-ex${ex.order}-${exIdx}`}
+                                          exercise={ex}
+                                          displayOrder={ex.order}
+                                          grade={gradeLabel}
+                                          subject={subjectLabel}
+                                          levelNumber={currentChapter?.num}
+                                          levelName={currentChapter?.title}
+                                          lessonTitle={lesson.title}
+                                          testId={`lesson-ex-${currentChapter?.num}-${lesson.order}-${ex.order}`}
+                                          onAskIdris={onAskIdris}
+                                        />
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                    {/* B. Review / Exam Section (Ordered & Deduplicated with extraExercises) */}
+                    {(contentMode === 'all' || contentMode === 'reviews') && (
+                      <div data-testid="level-review-section" className="space-y-3 pt-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                          <div className="flex items-center gap-2">
+                            <div
+                              className={`w-7 h-7 rounded-xl clay-inset flex items-center justify-center ${
+                                reviewFeed.sectionKind === 'exam' ? 'text-rose-600' : 'text-amber-600'
+                              }`}
+                            >
+                              <ClipboardCheck className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <h3 className="text-xs sm:text-sm font-black font-decorative text-slate-900">
+                                {reviewFeed.sectionTitle}
+                              </h3>
+                            </div>
+                          </div>
+
+                          <span
+                            className={`text-[10px] font-bold font-decorative px-2.5 py-0.5 rounded-full ${
+                              getItemKindMeta(reviewFeed.sectionKind).badgeClass
+                            }`}
+                          >
+                            {reviewFeed.sectionKind === 'exam' ? 'اختبار المستوى' : 'مراجعة المستوى'} ·{' '}
+                            {reviewFeed.primaryItems.length} أسئلة
+                          </span>
+                        </div>
+
+                        {reviewFeed.primaryItems.map((entry, idx) => (
+                          <React.Fragment
+                            key={entry.type === 'existing' ? entry.questionKey : entry.extraKey}
+                          >
+                            {entry.type === 'existing' ? (
+                              <QuestionCard
+                                question={entry.question}
+                                index={entry.qIdx}
+                                displayNumber={entry.displayOrder}
+                                chapterIndex={safeIdx}
+                                chapterNum={currentChapter.num}
+                                levelName={currentChapter.title}
+                                lessonTitle={reviewFeed.sectionTitle}
+                                grade={academicGrade}
+                                section={activeSection}
+                                questionKey={entry.questionKey}
+                                copyCount={entry.copyCount}
+                                isCompleted={entry.isCompleted}
+                                onCompleteKey={onCompleteQuestion}
+                                onCopyRecorded={handleCopyRecorded}
+                                onAskIdris={onAskIdris}
+                              />
+                            ) : (
+                              <CurriculumExerciseCard
+                                exercise={entry.exercise}
+                                displayOrder={entry.displayOrder}
+                                grade={gradeLabel}
+                                subject={subjectLabel}
+                                levelNumber={currentChapter.num}
+                                levelName={currentChapter.title}
+                                lessonTitle={reviewFeed.sectionTitle}
+                                isExtraReference={true}
+                                testId={`extra-review-card-${currentChapter.num}-${entry.displayOrder}`}
+                                onAskIdris={onAskIdris}
+                              />
+                            )}
+
+                            {idx === 0 && !competitionMode && (
+                              <div className="clay-card p-3.5 sm:p-4 bg-gradient-to-r from-indigo-50/90 via-sky-50/80 to-purple-50/90 border border-indigo-200/70 text-right space-y-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setIsAdExpanded(!isAdExpanded)}
+                                  className="w-full flex items-center justify-between gap-2 text-right focus:outline-none"
+                                >
+                                  <div className="flex items-center gap-2.5">
+                                    <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl clay-apple-blue flex items-center justify-center shrink-0 shadow-sm">
+                                      <Zap className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-300 fill-amber-300" />
+                                    </div>
+                                    <span className="text-xs sm:text-sm font-bold font-ios text-slate-900">
+                                      إعلان ترويجي للأداة (اضغط للعرض)
+                                    </span>
+                                  </div>
+                                  <span className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 font-ios px-2 py-0.5 rounded-lg clay-inset">
+                                    <span>{isAdExpanded ? 'إخفاء' : 'عرض'}</span>
+                                    {isAdExpanded ? (
+                                      <ChevronUp className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    )}
+                                  </span>
+                                </button>
+
+                                {isAdExpanded && (
+                                  <div className="pt-2 border-t border-indigo-200/50 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 text-right">
+                                    <div>
+                                      <div className="text-xs sm:text-sm font-bold font-ios text-slate-900">
+                                        عايز توفر وقتك وتنجز الفصول دي بمحاكاة بشرية هادئة؟
+                                      </div>
+                                      <p className="text-[11px] sm:text-xs text-slate-600 font-ios mt-0.5 leading-relaxed">
+                                        أداتي بتسجل وتجاوب بسلاسة وبأسلوب طبيعي يختصر عليك مجهود الحل اليدوي.
+                                      </p>
+                                    </div>
+                                    <div className="flex flex-row items-center gap-2 shrink-0 w-full sm:w-auto">
+                                      <button
+                                        type="button"
+                                        onClick={onOpenToolDetails}
+                                        className="clay-btn flex-1 sm:flex-initial py-1.5 px-3 text-xs font-bold text-indigo-600 font-ios text-center whitespace-nowrap"
+                                      >
+                                        شرح الميكانيزم
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenSubscription()}
+                                        className="clay-whatsapp flex-1 sm:flex-initial px-3.5 py-1.5 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 font-ios whitespace-nowrap"
+                                      >
+                                        <WhatsAppIcon className="w-4 h-4" />
+                                        <span>عاوز اشترك يخوياااا</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
+            ) : displayedQuestions.length === 0 && crossLevelJavaHits.length === 0 ? (
               <div className="clay-card p-6 text-center space-y-2">
                 <p className="text-sm font-bold font-ios text-slate-700">
-                  مفيش أسئلة مطابقة لبحثك في{' '}
+                  مفيش أسئلة أو دروس مطابقة لبحثك في{' '}
                   {searchAllChapters && debouncedSearch.trim() ? 'المادة' : 'المستوى ده'}.
                 </p>
                 <div className="flex items-center justify-center gap-2">
@@ -649,28 +1130,84 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                 </div>
               </div>
             ) : (
-              displayedQuestions.map((entry, idx) => (
-                <React.Fragment key={entry.questionKey}>
-                  <QuestionCard
-                    question={entry.question}
-                    index={entry.qIdx}
-                    chapterIndex={entry.chapterIdx}
-                    chapterNum={entry.chapterNum}
-                    grade={academicGrade}
-                    section={activeSection}
-                    questionKey={entry.questionKey}
-                    copyCount={entry.copyCount}
-                    chapterBadge={
-                      searchAllChapters && debouncedSearch.trim()
-                        ? `${activeSection === 'js' ? 'المستوى' : 'الفصل'} ${entry.chapterNum}`
-                        : undefined
-                    }
-                    isCompleted={entry.isCompleted}
-                    onCompleteKey={onCompleteQuestion}
-                    onCopyRecorded={handleCopyRecorded}
-                  />
+              <>
+                {crossLevelJavaHits.length > 0 && (
+                  <div data-testid="cross-level-lesson-hits" className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                      <div className="flex items-center gap-2">
+                        <div className="w-7 h-7 rounded-xl clay-inset flex items-center justify-center text-indigo-600">
+                          <BookOpen className="w-3.5 h-3.5" />
+                        </div>
+                        <h3 className="text-xs sm:text-sm font-black font-decorative text-slate-900">
+                          نتائج الدروس والتمارين عبر المستويات ({crossLevelJavaHits.length})
+                        </h3>
+                      </div>
+                    </div>
 
-                  {idx === 0 && (
+                    {crossLevelJavaHits.map((hit) => (
+                      <div key={hit.uniqueKey} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <span className="text-[11px] font-bold text-indigo-700 font-ios truncate">
+                            المستوى {hit.chapterNum}
+                            {hit.levelName ? ` — ${hit.levelName}` : ''} · {hit.lessonTitle}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchAllChapters(false);
+                              handleChapterNav(hit.chapterIdx);
+                            }}
+                            className="clay-btn px-2.5 py-1 rounded-full text-[10px] font-bold text-indigo-700 font-ios shrink-0 cursor-pointer"
+                          >
+                            فتح المستوى {hit.chapterNum}
+                          </button>
+                        </div>
+
+                        <CurriculumExerciseCard
+                          exercise={hit.exercise}
+                          displayOrder={hit.exercise.order}
+                          grade={gradeLabel}
+                          subject={subjectLabel}
+                          levelNumber={hit.chapterNum}
+                          levelName={hit.levelName}
+                          lessonTitle={hit.lessonTitle}
+                          isExtraReference={hit.source === 'extra'}
+                          onAskIdris={onAskIdris}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {displayedQuestions.map((entry, idx) => {
+                  const matchedChapter = resolvedChapters[entry.chapterIdx];
+                  const matchedChapterTitle = matchedChapter?.title;
+                  return (
+                    <React.Fragment key={entry.questionKey}>
+                    <QuestionCard
+                      question={entry.question}
+                      index={entry.qIdx}
+                      chapterIndex={entry.chapterIdx}
+                      chapterNum={entry.chapterNum}
+                      levelName={matchedChapterTitle}
+                      grade={academicGrade}
+                      section={activeSection}
+                      questionKey={entry.questionKey}
+                      copyCount={entry.copyCount}
+                      chapterBadge={
+                        searchAllChapters && debouncedSearch.trim()
+                          ? `${activeSection === 'js' ? 'المستوى' : 'الفصل'} ${entry.chapterNum}${
+                              matchedChapterTitle ? ` — ${matchedChapterTitle}` : ''
+                            }`
+                          : undefined
+                      }
+                      isCompleted={entry.isCompleted}
+                      onCompleteKey={onCompleteQuestion}
+                      onCopyRecorded={handleCopyRecorded}
+                      onAskIdris={onAskIdris}
+                    />
+
+                  {idx === 0 && !competitionMode && (
                     <div className="clay-card p-3.5 sm:p-4 bg-gradient-to-r from-indigo-50/90 via-sky-50/80 to-purple-50/90 border border-indigo-200/70 text-right space-y-2">
                       <button
                         type="button"
@@ -685,8 +1222,13 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                             إعلان ترويجي للأداة (اضغط للعرض)
                           </span>
                         </div>
-                        <span className="text-xs font-bold text-indigo-600 font-mono px-2 py-0.5 rounded-lg clay-inset">
-                          {isAdExpanded ? 'إخفاء ▲' : 'عرض ▼'}
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 font-ios px-2 py-0.5 rounded-lg clay-inset">
+                          <span>{isAdExpanded ? 'إخفاء' : 'عرض'}</span>
+                          {isAdExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
                         </span>
                       </button>
 
@@ -722,7 +1264,9 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
                     </div>
                   )}
                 </React.Fragment>
-              ))
+                );
+              })}
+              </>
             )}
           </div>
 
@@ -738,13 +1282,13 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
             </button>
 
             <span className="text-[11px] sm:text-xs font-bold font-decorative text-slate-500 text-center px-1">
-              {chapters.length > 0 ? `${safeIdx + 1} / ${chapters.length}` : '—'}
+              {resolvedChapters.length > 0 ? `${safeIdx + 1} / ${resolvedChapters.length}` : '—'}
             </span>
 
             <button
               type="button"
-              disabled={safeIdx >= chapters.length - 1}
-              onClick={() => handleChapterNav(Math.min(Math.max(0, chapters.length - 1), safeIdx + 1))}
+              disabled={safeIdx >= resolvedChapters.length - 1}
+              onClick={() => handleChapterNav(Math.min(Math.max(0, resolvedChapters.length - 1), safeIdx + 1))}
               className="clay-btn px-3 sm:px-5 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed font-ios whitespace-nowrap"
             >
               المستوى القادم
@@ -797,12 +1341,27 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
               </div>
             )}
           </div>
+
+          {/* 7. Lesson / Level Linked Student Comments */}
+          {currentChapter && (
+            <div data-testid="lesson-comments-panel">
+              <CommentsSection
+                compactLessonMode
+                lessonContext={{
+                  grade: academicGrade,
+                  section: activeSection,
+                  chapterNum: currentChapter.num,
+                  chapterTitle: currentChapter.title,
+                }}
+              />
+            </div>
+          )}
         </div>
 
         {/* Left Column: Chapter Sidebar */}
         <div className="lg:col-span-4 order-2">
           <ChapterSidebar
-            chapters={chapters}
+            chapters={resolvedChapters}
             currentChapterIdx={safeIdx}
             onSelectChapter={(idx) => handleChapterNav(idx)}
             searchQuery={sidebarSearch}
@@ -813,14 +1372,28 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
             onSelectSection={(sec) => {
               onSelectSection(sec);
               setCurrentChapterIdx(0);
+              setExpandedLessons({});
             }}
             completedQuestions={completedQuestions}
             isOpenMobile={isOpenMobile}
             onCloseMobile={() => setIsOpenMobile(false)}
             onOpenSubscription={onOpenSubscription}
+            competitionMode={competitionMode}
           />
         </div>
       </div>
+
+      <CurriculumResourcesPanel
+        isOpen={isResourcesOpen}
+        onClose={() => setIsResourcesOpen(false)}
+        chapters={resolvedChapters}
+        currentChapter={currentChapter}
+        currentChapterIdx={safeIdx}
+        academicGrade={academicGrade}
+        activeSection={activeSection}
+        onSelectChapter={(idx) => handleChapterNav(idx)}
+        onAskIdris={onAskIdris}
+      />
     </section>
   );
 };

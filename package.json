@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "migrate:d1": "tsx scripts/migrate-firestore-to-d1.ts",
     "migrate:firestore": "tsx scripts/migrate-sqlite-to-firestore.ts"
   },
   "dependencies": {
@@ -25,6 +26,8 @@
     "firebase": "^13.3.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "3.11.174",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
@@ -38,6 +41,7 @@
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "subset-font": "^2.10.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"

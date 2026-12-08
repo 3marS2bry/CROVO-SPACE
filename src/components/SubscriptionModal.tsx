@@ -25,7 +25,6 @@ import {
 } from '../utils/rules';
 import {
   buildSubscriptionMessageUrl,
-  buildSubscriptionWhatsappUrl,
   clearSubscriptionDraft,
   deriveOrderCodeFromRequestId,
   generateStableClientRequestId,
@@ -33,6 +32,17 @@ import {
   recordWhatsAppHandoffForReview,
   saveSubscriptionDraft,
 } from '../utils/orderDraft';
+import { BUNDLE_PLATFORMS_PRICE, FULL_PLATFORM_PRICE } from '../config/prices';
+import {
+  DEFAULT_TELEGRAM_CHANNEL_URL,
+  DEFAULT_TELEGRAM_CONTACT_URL,
+  OFFICIAL_WHATSAPP_DIGITS,
+  PAYMENT_WALLET_NUMBER,
+  resolveActiveWhatsappDigits,
+  resolveBackupWhatsappDigits,
+  resolvePaymentWalletNumber,
+  resolveTelegramContactUrl,
+} from '../config/contact';
 
 interface SubscriptionModalProps {
   isOpen: boolean;
@@ -49,23 +59,23 @@ function makeRequestId(): string {
 }
 
 const FALLBACK_CONFIG: PublicConfig = {
-  qureoOfferPrice: 50,
-  qureoOldPrice: 100,
-  finOfferPrice: 50,
-  finOldPrice: 100,
-  bundleOfferPrice: 100,
-  bundleOldPrice: 200,
-  offerEndsAt: new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString(),
+  qureoOfferPrice: FULL_PLATFORM_PRICE,
+  qureoOldPrice: FULL_PLATFORM_PRICE,
+  finOfferPrice: FULL_PLATFORM_PRICE,
+  finOldPrice: FULL_PLATFORM_PRICE,
+  bundleOfferPrice: BUNDLE_PLATFORMS_PRICE,
+  bundleOldPrice: BUNDLE_PLATFORMS_PRICE,
+  offerEndsAt: new Date(Date.now() - 3600_000).toISOString(),
   afterOfferMode: 'regular_price',
   ordersEnabled: true,
   pollClosed: false,
-  offerActive: true,
+  offerActive: false,
   serverTime: new Date().toISOString(),
   libraryAd: {
     enabled: true,
     title: 'لسه بتحل المنصة بنفسك؟',
     subtitle: 'وفر وقتك مع أداة CROVO',
-    priceText: 'حل المنصة بالكامل بـ50 جنيه فقط',
+    priceText: `حل المنصة بالكامل بـ${FULL_PLATFORM_PRICE} جنيه فقط`,
     ctaText: 'اعرف أكتر',
   },
   heroPromo: {
@@ -80,7 +90,12 @@ const FALLBACK_CONFIG: PublicConfig = {
   },
   notificationsEnabled: true,
   notificationsIntervalDays: 3,
-  adminWhatsappDisplay: '201550324450',
+  adminWhatsappDisplay: OFFICIAL_WHATSAPP_DIGITS,
+  paymentWalletNumber: PAYMENT_WALLET_NUMBER,
+  backupWhatsappEnabled: false,
+  backupWhatsappNumber: '',
+  telegramChannelUrl: DEFAULT_TELEGRAM_CHANNEL_URL,
+  telegramContactUrl: DEFAULT_TELEGRAM_CONTACT_URL,
 };
 
 const STEP_LABELS: Array<{ key: Exclude<WizardStep, 'receipt'>; num: number; label: string }> = [
@@ -131,6 +146,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   const [receipt, setReceipt] = useState<OrderReceipt | null>(null);
   const [receiptSavedToServer, setReceiptSavedToServer] = useState(true);
   const [receiptWhatsappUrl, setReceiptWhatsappUrl] = useState<string>('');
+  const [receiptBackupWhatsappUrl, setReceiptBackupWhatsappUrl] = useState<string>('');
+
+  const paymentWalletNumber = resolvePaymentWalletNumber(activeConfig);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -200,6 +218,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     setReceipt(null);
     setReceiptSavedToServer(true);
     setReceiptWhatsappUrl('');
+    setReceiptBackupWhatsappUrl('');
   };
 
   const handleClose = () => {
@@ -209,6 +228,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     } else {
       setPlatformPassword('');
       setReceiptWhatsappUrl('');
+      setReceiptBackupWhatsappUrl('');
     }
     onClose();
   };
@@ -344,9 +364,14 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       savedToServer = false;
     }
 
+    const activeWhatsappDigits = resolveActiveWhatsappDigits(activeConfig);
+    const backupWhatsappDigits = resolveBackupWhatsappDigits(activeConfig);
+    const telegramContactUrl = resolveTelegramContactUrl(activeConfig);
+
     const msgUrl = buildSubscriptionMessageUrl({
       channel,
-      whatsappNumber: activeConfig.adminWhatsappDisplay,
+      whatsappNumber: activeWhatsappDigits,
+      telegramContactUrl,
       orderCode: resolvedOrder.orderCode,
       fullName: resolvedOrder.fullName,
       grade: resolvedOrder.grade,
@@ -361,9 +386,30 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
       manualConfirmationNeeded: !savedToServer,
     });
 
+    const backupMsgUrl =
+      channel === 'whatsapp' && backupWhatsappDigits
+        ? buildSubscriptionMessageUrl({
+            channel: 'whatsapp',
+            whatsappNumber: backupWhatsappDigits,
+            orderCode: resolvedOrder.orderCode,
+            fullName: resolvedOrder.fullName,
+            grade: resolvedOrder.grade,
+            platformLabel: resolvedOrder.platformLabel,
+            sectionDetails: resolvedOrder.sectionDetails,
+            platformUsername: trimmedUsername,
+            platformPassword: passwordSnapshot,
+            oldPrice: resolvedOrder.oldPrice,
+            finalPrice: resolvedOrder.finalPrice,
+            offerApplied: resolvedOrder.offerApplied,
+            paymentMethod: resolvedOrder.paymentMethod,
+            manualConfirmationNeeded: !savedToServer,
+          })
+        : '';
+
     setReceipt(resolvedOrder);
     setReceiptSavedToServer(savedToServer);
     setReceiptWhatsappUrl(msgUrl);
+    setReceiptBackupWhatsappUrl(backupMsgUrl);
     // Clear raw password input field & non-sensitive draft immediately
     setPlatformPassword('');
     clearSubscriptionDraft();
@@ -976,23 +1022,38 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
             </div>
 
             {/* Payment Method */}
-            <div>
-              <label
-                htmlFor="sub-payment"
-                className="block text-xs font-bold text-slate-800 mb-1 font-ios"
-              >
-                طريقة الدفع:
-              </label>
-              <select
-                id="sub-payment"
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl text-sm font-ios clay-inset border-none outline-none text-slate-900 min-h-[44px]"
-              >
-                <option value="محفظة إلكترونية (كاش)">محفظة إلكترونية (كاش)</option>
-                <option value="فودافون كاش">فودافون كاش</option>
-                <option value="إنستا باي">إنستا باي</option>
-              </select>
+            <div className="space-y-2.5">
+              <div>
+                <label
+                  htmlFor="sub-payment"
+                  className="block text-xs font-bold text-slate-800 mb-1 font-ios"
+                >
+                  طريقة الدفع:
+                </label>
+                <select
+                  id="sub-payment"
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm font-ios clay-inset border-none outline-none text-slate-900 min-h-[44px]"
+                >
+                  <option value="محفظة إلكترونية (كاش)">محفظة إلكترونية (كاش)</option>
+                  <option value="فودافون كاش">فودافون كاش</option>
+                  <option value="إنستا باي">إنستا باي</option>
+                </select>
+              </div>
+
+              <div className="p-3 rounded-2xl clay-inset flex flex-wrap items-center justify-between gap-2 text-xs font-ios border border-amber-200/70">
+                <span className="font-bold text-slate-700">
+                  رقم التحويل المالي / فودافون كاش (للتحويل فقط):
+                </span>
+                <span
+                  dir="ltr"
+                  data-testid="payment-wallet-number"
+                  className="font-mono font-black text-indigo-700 text-sm"
+                >
+                  {paymentWalletNumber}
+                </span>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-2">
@@ -1150,6 +1211,12 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 <div>
                   طريقة الدفع: <span className="font-bold">{receipt.paymentMethod}</span>
                 </div>
+                <div>
+                  رقم محفظة التحويل (للتحويل فقط):{' '}
+                  <span dir="ltr" className="font-mono font-black text-indigo-700">
+                    {paymentWalletNumber}
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -1181,6 +1248,19 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               {channel === 'telegram' ? <TelegramIcon className="w-5 h-5" /> : <WhatsAppIcon className="w-5 h-5" />}
               <span>{channel === 'telegram' ? 'فتح تيليجرام وإرسال رسالة الاشتراك' : 'فتح واتساب وإرسال رسالة الاشتراك'}</span>
             </a>
+
+            {receiptBackupWhatsappUrl && (
+              <a
+                data-testid="open-backup-whatsapp"
+                href={receiptBackupWhatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="clay-btn w-full py-2.5 px-4 rounded-xl text-xs font-bold text-emerald-700 flex items-center justify-center gap-2 font-ios"
+              >
+                <WhatsAppIcon className="w-4 h-4" />
+                <span>رقم واتساب احتياطي للتواصل (عند الحاجة)</span>
+              </a>
+            )}
 
             <button
               type="button"

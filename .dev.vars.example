@@ -13,7 +13,7 @@ ADMIN_FIREBASE_EMAIL=""
 ADMIN_FIREBASE_PASSWORD=""
 
 # Public WhatsApp click-to-chat number (digits only with country code)
-ADMIN_WHATSAPP_NUMBER="201550324450"
+ADMIN_WHATSAPP_NUMBER="994402062827"
 
 # Persistent Web Push VAPID keys (generate via `npx web-push generate-vapid-keys`)
 VAPID_SUBJECT="mailto:support@crovo.space"
@@ -22,3 +22,14 @@ VAPID_PRIVATE_KEY=""
 
 # Optional cron dispatch secret
 PUSH_CRON_SECRET=""
+
+# Server-Side Gemini API Key for IDRIS Tutor (configure via Cloudflare Dashboard / .dev.vars)
+GEMINI_API_KEY=""
+
+# Server-Side Mode Switch Secret (configure via Cloudflare Dashboard / .dev.vars - NEVER commit real value)
+CROVO_MODE_SECRET=""
+
+# Cloudflare Pages local `wrangler pages dev` bindings come from wrangler.toml:
+# - DB (D1 SQLite database)
+# - MEDIA_BUCKET (R2 object storage)
+# - RATE_LIMIT_KV (KV rate limit + idempotency)
