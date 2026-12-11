@@ -809,24 +809,54 @@ export interface D1NewsRecord {
   updatedAt: string;
 }
 
-const newsSchemaMigrated = new WeakSet<D1Database>();
+const newsSchemaExtended = new WeakSet<D1Database>();
+const newsSchemaHasExtendedRead = new WeakMap<D1Database, boolean>();
+
+async function checkHasExtendedNewsColumnsD1(db: D1Database): Promise<boolean> {
+  if (newsSchemaExtended.has(db)) return true;
+  const cached = newsSchemaHasExtendedRead.get(db);
+  if (cached !== undefined) return cached;
+  try {
+    const info = await d1All<{ name?: string }>(db.prepare('PRAGMA table_info(news)'));
+    const cols = new Set(info.map((c) => String(c.name || '').toLowerCase()));
+    const hasAll =
+      cols.has('show_in_ticker') &&
+      cols.has('sort_order') &&
+      cols.has('published_at') &&
+      cols.has('is_draft');
+    newsSchemaHasExtendedRead.set(db, hasAll);
+    if (hasAll) newsSchemaExtended.add(db);
+    return hasAll;
+  } catch {
+    return false;
+  }
+}
 
 async function ensureNewsExtendedColumnsD1(db: D1Database): Promise<void> {
-  if (newsSchemaMigrated.has(db)) return;
-  const alterStatements = [
-    'ALTER TABLE news ADD COLUMN show_in_ticker INTEGER NOT NULL DEFAULT 1',
-    'ALTER TABLE news ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 10',
-    'ALTER TABLE news ADD COLUMN published_at TEXT',
-    'ALTER TABLE news ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0',
+  if (newsSchemaExtended.has(db)) return;
+  let existingCols = new Set<string>();
+  try {
+    const info = await d1All<{ name?: string }>(db.prepare('PRAGMA table_info(news)'));
+    existingCols = new Set(info.map((c) => String(c.name || '').toLowerCase()));
+  } catch {
+    // ignore pragma failures
+  }
+  const missingAlters: Array<[string, string]> = [
+    ['show_in_ticker', 'ALTER TABLE news ADD COLUMN show_in_ticker INTEGER NOT NULL DEFAULT 1'],
+    ['sort_order', 'ALTER TABLE news ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 10'],
+    ['published_at', 'ALTER TABLE news ADD COLUMN published_at TEXT'],
+    ['is_draft', 'ALTER TABLE news ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0'],
   ];
-  for (const sql of alterStatements) {
+  for (const [colName, sql] of missingAlters) {
+    if (existingCols.has(colName)) continue;
     try {
       await db.prepare(sql).run();
     } catch {
       // Column already exists or SQLite read-only/legacy schema — safe to continue
     }
   }
-  newsSchemaMigrated.add(db);
+  newsSchemaExtended.add(db);
+  newsSchemaHasExtendedRead.set(db, true);
 }
 
 function mapNewsRow(r: Record<string, unknown>): D1NewsRecord {
@@ -860,16 +890,19 @@ function mapNewsRow(r: Record<string, unknown>): D1NewsRecord {
 }
 
 export async function listNewsD1(db: D1Database, activeOnly: boolean): Promise<D1NewsRecord[]> {
-  await ensureNewsExtendedColumnsD1(db);
-  const sql = activeOnly
-    ? 'SELECT * FROM news WHERE is_active = 1 AND COALESCE(is_draft, 0) = 0 ORDER BY COALESCE(sort_order, 10) ASC, created_at DESC LIMIT 80'
-    : 'SELECT * FROM news ORDER BY COALESCE(sort_order, 10) ASC, created_at DESC LIMIT 200';
+  const hasExtended = await checkHasExtendedNewsColumnsD1(db);
+  const sql = hasExtended
+    ? activeOnly
+      ? 'SELECT * FROM news WHERE is_active = 1 AND COALESCE(is_draft, 0) = 0 ORDER BY COALESCE(sort_order, 10) ASC, created_at DESC LIMIT 80'
+      : 'SELECT * FROM news ORDER BY COALESCE(sort_order, 10) ASC, created_at DESC LIMIT 200'
+    : activeOnly
+      ? 'SELECT * FROM news WHERE is_active = 1 ORDER BY created_at DESC LIMIT 80'
+      : 'SELECT * FROM news ORDER BY created_at DESC LIMIT 200';
   const rows = await d1All<Record<string, unknown>>(db.prepare(sql));
   return rows.map(mapNewsRow);
 }
 
 export async function getNewsByIdD1(db: D1Database, id: string): Promise<D1NewsRecord | null> {
-  await ensureNewsExtendedColumnsD1(db);
   const row = await d1First<Record<string, unknown>>(
     db.prepare('SELECT * FROM news WHERE id = ? LIMIT 1').bind(id)
   );

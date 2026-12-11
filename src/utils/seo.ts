@@ -1,5 +1,6 @@
 export {
   ROUTE_SEO,
+  applyBookSeo,
   applyRouteSeo,
   buildSchemaGraph,
   getAllPublicSeoRoutes,

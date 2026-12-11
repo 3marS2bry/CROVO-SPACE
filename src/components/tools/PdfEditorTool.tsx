@@ -154,7 +154,21 @@ function rgbToHsv(r0: number, g0: number, b0: number): [number, number, number] 
   return [h, M ? d / M : 0, M];
 }
 
-export const PdfEditorTool: React.FC = () => {
+export interface PdfEditorToolProps {
+  initialPdfUrl?: string;
+  initialPdfName?: string;
+  initialPage?: number;
+  embeddedMode?: boolean;
+  onCloseEditor?: () => void;
+}
+
+export const PdfEditorTool: React.FC<PdfEditorToolProps> = ({
+  initialPdfUrl,
+  initialPdfName,
+  initialPage,
+  embeddedMode = false,
+  onCloseEditor,
+}) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const pageBoxRef = useRef<HTMLDivElement | null>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -892,8 +906,9 @@ export const PdfEditorTool: React.FC = () => {
     const thumbCanvas = document.createElement('canvas');
     const g = thumbCanvas.getContext('2d', { alpha: false });
     const list = pagesRef.current;
+    const maxThumbs = list.length > 60 ? 36 : list.length;
     try {
-      for (let i = 0; i < list.length; i++) {
+      for (let i = 0; i < maxThumbs; i++) {
         if (!mountedRef.current || tok !== thumbTokRef.current || !sidebarOpenRef.current) break;
         const pg = list[i];
         let pdfPage: any = null;
@@ -961,73 +976,122 @@ export const PdfEditorTool: React.FC = () => {
     [draw]
   );
 
+  const loadPdfFromBytes = useCallback(
+    async (bytes: Uint8Array, rawName: string, targetPage = 1) => {
+      setOpenError(null);
+      setLoadingMsg('جاري فتح المستند وتجهيز المحرك المحلي...');
+      try {
+        const pdfjsLib = await loadPdfJs();
+        if (!mountedRef.current) return;
+        await cleanupAllDocs();
+
+        const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+        if (!mountedRef.current) {
+          await doc.destroy?.();
+          return;
+        }
+
+        const sourceId = createEditorUid('src');
+        sourcesBytesRef.current.set(sourceId, bytes);
+        sourceSizesRef.current.set(sourceId, bytes.byteLength);
+        sourcePageCountsRef.current.set(sourceId, doc.numPages);
+        sourceDocsRef.current.set(sourceId, doc);
+
+        const loadedPages: PageState[] = [];
+        for (let i = 1; i <= doc.numPages; i++) {
+          if (!mountedRef.current) return;
+          const p = await doc.getPage(i);
+          loadedPages.push({
+            id: createEditorUid('pg'),
+            sourceId,
+            src: i,
+            inh: p.rotate || 0,
+            extra: 0,
+            annots: [],
+          });
+          p.cleanup?.();
+          if (i % 25 === 0) await new Promise((r) => window.setTimeout(r, 0));
+        }
+
+        const baseName = rawName.replace(/\.pdf$/i, '') || 'document';
+        const safeInitialIdx = Math.max(0, Math.min(loadedPages.length - 1, Math.round(targetPage) - 1));
+        pagesRef.current = loadedPages;
+        curRef.current = safeInitialIdx;
+        histRef.current = [];
+        futRef.current = [];
+        selRef.current = null;
+        zoomRef.current = 1;
+        fitModeRef.current = 'width';
+        setFitMode('width');
+        setZoomPct(100);
+        setFname(baseName);
+        setExportName(`${baseName}-edited`);
+        setSelectedPageIds(new Set());
+        setIsScannedDoc(false);
+        setLoadingMsg('');
+        setHasDoc(true);
+        updHistButtons();
+        toolRef.current = 'select';
+        setActiveTool('select');
+
+        if (showPageTimerRef.current !== null) window.clearTimeout(showPageTimerRef.current);
+        showPageTimerRef.current = window.setTimeout(() => {
+          showPageTimerRef.current = null;
+          if (mountedRef.current) void showPage();
+        }, 25);
+
+        void buildPageThumbnails();
+        void indexAllPagesTextInBackground(loadedPages);
+      } catch (err) {
+        if (mountedRef.current) {
+          setLoadingMsg('');
+          setOpenError(classifyPdfOpenError(err));
+        }
+      }
+    },
+    [buildPageThumbnails, cleanupAllDocs, indexAllPagesTextInBackground, showPage, updHistButtons]
+  );
+
+  const preloadedUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialPdfUrl || preloadedUrlRef.current === initialPdfUrl) return;
+    preloadedUrlRef.current = initialPdfUrl;
+    const ac = new AbortController();
+    setOpenError(null);
+    setHasDoc(false);
+    setLoadingMsg('جاري تحميل ملف الكتاب داخل محرر PDF المباشر...');
+    (async () => {
+      try {
+        const res = await fetch(initialPdfUrl, { signal: ac.signal });
+        if (!res.ok) {
+          throw new Error(`تعذر تحميل الملف (${res.status})`);
+        }
+        const buf = await res.arrayBuffer();
+        if (ac.signal.aborted || !mountedRef.current) return;
+        await loadPdfFromBytes(
+          new Uint8Array(buf),
+          initialPdfName || 'textbook.pdf',
+          initialPage || 1
+        );
+      } catch (err) {
+        if (ac.signal.aborted || !mountedRef.current) return;
+        setLoadingMsg('');
+        setOpenError(err instanceof Error ? err.message : 'تعذر فتح الكتاب للتحرير المباشر.');
+      }
+    })();
+    return () => {
+      ac.abort();
+    };
+  }, [initialPdfUrl, initialPdfName, initialPage, loadPdfFromBytes]);
+
   const handleFileUpload = async (file: File | undefined) => {
     if (!file) return;
     setOpenError(null);
     setLoadingMsg('جاري فتح المستند وتجهيز المحرك المحلي...');
     try {
-      const pdfjsLib = await loadPdfJs();
-      if (!mountedRef.current) return;
-      await cleanupAllDocs();
-
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!mountedRef.current) return;
-      const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
-      if (!mountedRef.current) {
-        await doc.destroy?.();
-        return;
-      }
-
-      const sourceId = createEditorUid('src');
-      sourcesBytesRef.current.set(sourceId, bytes);
-      sourceSizesRef.current.set(sourceId, bytes.byteLength);
-      sourcePageCountsRef.current.set(sourceId, doc.numPages);
-      sourceDocsRef.current.set(sourceId, doc);
-
-      const loadedPages: PageState[] = [];
-      for (let i = 1; i <= doc.numPages; i++) {
-        if (!mountedRef.current) return;
-        const p = await doc.getPage(i);
-        loadedPages.push({
-          id: createEditorUid('pg'),
-          sourceId,
-          src: i,
-          inh: p.rotate || 0,
-          extra: 0,
-          annots: [],
-        });
-        p.cleanup?.();
-        if (i % 25 === 0) await new Promise((r) => window.setTimeout(r, 0));
-      }
-
-      const baseName = file.name.replace(/\.pdf$/i, '') || 'document';
-      pagesRef.current = loadedPages;
-      curRef.current = 0;
-      histRef.current = [];
-      futRef.current = [];
-      selRef.current = null;
-      zoomRef.current = 1;
-      fitModeRef.current = 'width';
-      setFitMode('width');
-      setZoomPct(100);
-      setFname(baseName);
-      setExportName(`${baseName}-edited`);
-      setSelectedPageIds(new Set());
-      setIsScannedDoc(false);
-      setLoadingMsg('');
-      setHasDoc(true);
-      updHistButtons();
-      toolRef.current = 'select';
-      setActiveTool('select');
-
-      if (showPageTimerRef.current !== null) window.clearTimeout(showPageTimerRef.current);
-      showPageTimerRef.current = window.setTimeout(() => {
-        showPageTimerRef.current = null;
-        if (mountedRef.current) void showPage();
-      }, 25);
-
-      void buildPageThumbnails();
-      void indexAllPagesTextInBackground(loadedPages);
+      await loadPdfFromBytes(bytes, file.name, 1);
     } catch (err) {
       if (mountedRef.current) {
         setLoadingMsg('');
@@ -2485,23 +2549,23 @@ export const PdfEditorTool: React.FC = () => {
                     </button>
 
                     <div className="flex flex-col gap-1 shrink-0">
-                      <button
+                       <button
                         type="button"
                         disabled={idx === 0}
                         onClick={() => void handlePageAction('mvUp', idx)}
                         aria-label={`تحريك صفحة ${idx + 1} للأعلى`}
-                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                        className="min-w-[36px] min-h-[36px] w-9 h-9 rounded-xl clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
                       >
-                        <ArrowUp className="w-3.5 h-3.5" />
+                        <ArrowUp className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
                         disabled={idx >= pageCount - 1}
                         onClick={() => void handlePageAction('mvDown', idx)}
                         aria-label={`تحريك صفحة ${idx + 1} للأسفل`}
-                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                        className="min-w-[36px] min-h-[36px] w-9 h-9 rounded-xl clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
                       >
-                        <ArrowDown className="w-3.5 h-3.5" />
+                        <ArrowDown className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
@@ -2640,9 +2704,9 @@ export const PdfEditorTool: React.FC = () => {
                           openTextOrNoteModal('note', item.annot.x || 80, item.annot.y || 80, item.annot);
                         }}
                         aria-label="تعديل الملاحظة"
-                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center text-slate-600 cursor-pointer"
+                        className="min-w-[36px] min-h-[36px] w-9 h-9 rounded-xl clay-btn flex items-center justify-center text-slate-600 cursor-pointer"
                       >
-                        <Pencil className="w-3 h-3" />
+                        <Pencil className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
@@ -2657,9 +2721,9 @@ export const PdfEditorTool: React.FC = () => {
                           }
                         }}
                         aria-label="حذف الملاحظة"
-                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center text-rose-600 cursor-pointer"
+                        className="min-w-[36px] min-h-[36px] w-9 h-9 rounded-xl clay-btn flex items-center justify-center text-rose-600 cursor-pointer"
                       >
-                        <Trash2 className="w-3 h-3" />
+                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
@@ -2708,6 +2772,31 @@ export const PdfEditorTool: React.FC = () => {
       )}
 
       {!hasDoc ? (
+        embeddedMode && (loadingMsg || openError) ? (
+          <div className="py-12 px-4 max-w-lg mx-auto text-center space-y-4">
+            <div className="w-14 h-14 rounded-2xl clay-apple-blue text-white flex items-center justify-center mx-auto shadow-md">
+              <PenLine className="w-6 h-6" />
+            </div>
+            <h2 className="text-base sm:text-lg font-black font-ios text-slate-900">
+              {initialPdfName || 'محرر PDF المباشر'}
+            </h2>
+            {loadingMsg && (
+              <p className="text-xs sm:text-sm font-bold font-ios text-indigo-700 animate-pulse">
+                {loadingMsg}
+              </p>
+            )}
+            {openError && <ToolAlert tone="error">{openError}</ToolAlert>}
+            {onCloseEditor && (
+              <button
+                type="button"
+                onClick={onCloseEditor}
+                className="min-h-[42px] px-5 rounded-full clay-btn text-xs font-bold font-ios text-slate-700 cursor-pointer"
+              >
+                العودة للمعاينة
+              </button>
+            )}
+          </div>
+        ) : (
         <div className="py-8 sm:py-12 px-2 max-w-xl mx-auto text-center space-y-5">
           <div className="w-16 h-16 rounded-3xl clay-apple-blue text-white flex items-center justify-center mx-auto shadow-md">
             <Upload className="w-8 h-8" />
@@ -2747,6 +2836,7 @@ export const PdfEditorTool: React.FC = () => {
           )}
           {openError && <ToolAlert tone="error">{openError}</ToolAlert>}
         </div>
+        )
       ) : (
         <div className="space-y-2.5 sm:space-y-3">
           {/* Unified Workspace Top Toolbar */}
@@ -2858,20 +2948,30 @@ export const PdfEditorTool: React.FC = () => {
                 <Search className="w-4 h-4" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setHasDoc(false);
-                  void cleanupAllDocs();
-                  pagesRef.current = [];
-                  histRef.current = [];
-                  futRef.current = [];
-                  selRef.current = null;
-                }}
-                className="hidden sm:inline-flex min-h-[40px] px-3 rounded-xl clay-btn text-xs font-bold font-ios text-slate-600 cursor-pointer items-center"
-              >
-                ملف آخر
-              </button>
+              {embeddedMode && onCloseEditor ? (
+                <button
+                  type="button"
+                  onClick={onCloseEditor}
+                  className="hidden sm:inline-flex min-h-[40px] px-3 rounded-xl clay-btn text-xs font-bold font-ios text-slate-700 cursor-pointer items-center"
+                >
+                  العودة للمعاينة
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHasDoc(false);
+                    void cleanupAllDocs();
+                    pagesRef.current = [];
+                    histRef.current = [];
+                    futRef.current = [];
+                    selRef.current = null;
+                  }}
+                  className="hidden sm:inline-flex min-h-[40px] px-3 rounded-xl clay-btn text-xs font-bold font-ios text-slate-600 cursor-pointer items-center"
+                >
+                  ملف آخر
+                </button>
+              )}
 
               <button
                 type="button"

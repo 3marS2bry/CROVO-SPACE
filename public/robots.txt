@@ -1,8 +1,13 @@
 User-agent: *
 Allow: /
+Allow: /books
+Allow: /tools
+Allow: /news
+Allow: /idris
 Allow: /tool
 Allow: /reviews
 Allow: /media/
+Allow: /assets/aistudio/*.pdf$
 Allow: /og-cover.jpg
 Disallow: /admin
 Disallow: /admin/

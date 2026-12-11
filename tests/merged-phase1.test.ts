@@ -331,10 +331,10 @@ test('Scenario 1 & 6: POST /api/analytics/flush (x-cron-secret + admin Bearer) f
     );
     assert.equal(evRes.status, 202);
 
-    // Check 30-day TTL on KV puts for abuf keys
+    // Check 95-day TTL on KV puts for abuf keys (supports 90d analytics window)
     const bucketPuts = kv.putCalls.filter((c) => c.key.startsWith('abuf:'));
     assert.ok(bucketPuts.length >= 2);
-    assert.ok(bucketPuts.every((c) => c.expirationTtl === 30 * 86_400));
+    assert.ok(bucketPuts.every((c) => c.expirationTtl === 95 * 86_400));
 
     // Unauthorized flush rejected
     const unauthFlush = await handleApiRequest(

@@ -195,9 +195,73 @@ export async function createCrovoApp(options: CreateServerOptions = {}) {
   const app = express();
   app.set('trust proxy', 1);
 
+  const OFFICIAL_TEXTBOOK_PDF_MAP: Record<string, { diskFile: string; downloadName: string }> = {
+    '_________________________crovospace__by________________3d044172.pdf': {
+      diskFile: '_________________________CrovoSpace__by________________3d044172.pdf',
+      downloadName: 'كتاب_البرمجه_اولى_ثانوي_(CrovoSpace)_by_عُـمـر_صَـبـري.pdf',
+    },
+    '______________________________crovospace__by________________626605e0.pdf': {
+      diskFile: '______________________________CrovoSpace__by________________626605e0.pdf',
+      downloadName: 'كتاب_البرمجه_اولى_ثانوي_لغات_(CrovoSpace)_by_عُـمـر_صَـبـري.pdf',
+    },
+    '________________________________1__crovospace__by________________e99bc6fe.pdf': {
+      diskFile: '________________________________1__CrovoSpace__by________________e99bc6fe.pdf',
+      downloadName: 'كتاب_البرمجه_تانيه_بكالوريا_جزء_1_(CrovoSpace)_by_عُـمـر_صَـبـري.pdf',
+    },
+    '________________________________1_______crovospace__by________________f77de121.pdf': {
+      diskFile: '________________________________1_______CrovoSpace__by________________f77de121.pdf',
+      downloadName: 'كتاب_البرمجه_تانيه_بكالوريا_جزء_1_لغات_(CrovoSpace)_by_عُـمـر_صَـبـري.pdf',
+    },
+    '________________________________2__crovospace__by________________527e86ea.pdf': {
+      diskFile: '________________________________2__CrovoSpace__by________________527e86ea.pdf',
+      downloadName: 'كتاب_البرمجه_تانيه_بكالوريا_جزء_2_(CrovoSpace)_by_عُـمـر_صَـبـري.pdf',
+    },
+    '________________________________2_______crovospace__by________________ea49d909.pdf': {
+      diskFile: '________________________________2_______CrovoSpace__by________________ea49d909.pdf',
+      downloadName: 'كتاب_البرمجه_تانيه_بكالوريا_جزء_2_لغات_(CrovoSpace)_by_عُـمـر_صَـبـري.pdf',
+    },
+  };
+
+  // Serve only the 6 verified textbook PDFs in /assets/aistudio/ with clean inline/download headers
+  app.get('/assets/aistudio/:filename', (req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
+    const rawName = (req.params.filename || '').toLowerCase();
+    const matched = OFFICIAL_TEXTBOOK_PDF_MAP[rawName];
+    if (!matched) {
+      next();
+      return;
+    }
+    const candidates = [
+      path.resolve(process.cwd(), 'public', 'assets', 'aistudio', matched.diskFile),
+      path.resolve(process.cwd(), 'dist', 'assets', 'aistudio', matched.diskFile),
+    ];
+    const targetPath = candidates.find((p) => fs.existsSync(p));
+    if (!targetPath) {
+      res.status(404).type('text/plain').send('Not Found');
+      return;
+    }
+    const isDownload = req.query.download === '1';
+    const dispositionType = isDownload ? 'attachment' : 'inline';
+    const encodedName = encodeURIComponent(matched.downloadName);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `${dispositionType}; filename="${matched.diskFile}"; filename*=UTF-8''${encodedName}`
+    );
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(targetPath);
+  });
+
   // Never expose internal source study/audit artifacts publicly over HTTP
   app.use((req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
     const cleanPath = (req.path || '').toLowerCase();
+    const aistudioFilename = cleanPath.startsWith('/assets/aistudio/')
+      ? cleanPath.slice('/assets/aistudio/'.length)
+      : '';
+    if (aistudioFilename && OFFICIAL_TEXTBOOK_PDF_MAP[aistudioFilename]) {
+      next();
+      return;
+    }
     if (
       /\/assets\/aistudio\/.*\.(md|pdf|txt|json)$/i.test(cleanPath) ||
       cleanPath.includes('t_41561cc2') ||
@@ -228,37 +292,73 @@ export async function createCrovoApp(options: CreateServerOptions = {}) {
 
   app.get('/robots.txt', (_req, res) => {
     res.type('text/plain; charset=utf-8').send(
-      `User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: https://crovo-space.ai.studio/sitemap.xml\n`
+      `User-agent: *\nAllow: /\nAllow: /books\nAllow: /tools\nAllow: /tool\nAllow: /reviews\nAllow: /news\nAllow: /idris\nAllow: /assets/aistudio/*.pdf$\nDisallow: /admin\nDisallow: /api/\nSitemap: https://crovo-space.ai.studio/sitemap.xml\n`
     );
   });
 
   app.get('/sitemap.xml', (_req, res) => {
+    const bookSlugs = [
+      'programming-ai-sec1-ar',
+      'programming-ai-sec1-en',
+      'programming-ai-bac2-term1-ar',
+      'programming-ai-bac2-term1-en',
+      'programming-ai-bac2-term2-ar',
+      'programming-ai-bac2-term2-en',
+    ];
+    const bookUrlsXml = bookSlugs
+      .map(
+        (slug) => `  <url>
+    <loc>https://crovo-space.ai.studio/books?book=${slug}</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>`
+      )
+      .join('\n');
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://crovo-space.ai.studio/</loc>
+    <lastmod>2026-12-11</lastmod>
     <changefreq>daily</changefreq>
     <priority>1.0</priority>
   </url>
   <url>
     <loc>https://crovo-space.ai.studio/books</loc>
+    <lastmod>2026-12-11</lastmod>
     <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
+    <priority>0.95</priority>
   </url>
+${bookUrlsXml}
   <url>
     <loc>https://crovo-space.ai.studio/news</loc>
+    <lastmod>2026-12-11</lastmod>
     <changefreq>daily</changefreq>
     <priority>0.9</priority>
   </url>
   <url>
     <loc>https://crovo-space.ai.studio/tools</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://crovo-space.ai.studio/idris</loc>
+    <lastmod>2026-12-11</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://crovo-space.ai.studio/tool</loc>
+    <lastmod>2026-12-11</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
     <loc>https://crovo-space.ai.studio/reviews</loc>
+    <lastmod>2026-12-11</lastmod>
     <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
+    <priority>0.75</priority>
   </url>
 </urlset>`;
     res.type('application/xml; charset=utf-8').send(xml);

@@ -450,12 +450,14 @@ function d1BookToFirestoreShape(b: D1BookRecord): {
 
 function d1NewsToFirestoreShape(n: D1NewsRecord): {
   id: string;
+  path: string;
   data: Record<string, unknown>;
   createTime: string;
   updateTime: string;
 } {
   return {
     id: n.id,
+    path: `news/${n.id}`,
     data: {
       id: n.id,
       title: n.title,
@@ -6835,27 +6837,56 @@ ${
           }
         };
 
+        const loadAdminSharedExtras = async (forceExtraRefresh: boolean) => {
+          const extrasKey = `${scopeKey}:shared_extras:${admin.idToken ? 'auth' : 'pub'}`;
+          if ((!isMockedFetchActive() || allowAdminCacheInMock) && !forceExtraRefresh) {
+            const hit = adminReadCache.get(extrasKey);
+            if (hit && hit.expiresAt > Date.now()) {
+              return hit.value as {
+                pushDocs: Array<{ id: string; data: Record<string, unknown> }>;
+                notifLogDocs: Array<{ id: string; data: Record<string, unknown> }>;
+                bookDocs: Array<{ id: string; data: Record<string, unknown> }>;
+                newsDocs: Array<{ id: string; data: Record<string, unknown> }>;
+              };
+            }
+          }
+          const [pushList, notifList, bookList, newsList] = await Promise.all([
+            safeExtraListIfAdmin<Record<string, unknown>>('push_subscriptions', { pageSize: 300, maxDocs: 1000 }),
+            safeExtraListIfAdmin<Record<string, unknown>>('notification_logs', { pageSize: 50, maxDocs: 50 }),
+            loadAnalyticsBooksDocs(),
+            loadAnalyticsNewsDocs(),
+          ]);
+          const extrasVal = {
+            pushDocs: pushList,
+            notifLogDocs: notifList,
+            bookDocs: bookList,
+            newsDocs: newsList,
+          };
+          if (extraFailedCols.length === 0 && (!isMockedFetchActive() || allowAdminCacheInMock)) {
+            adminReadCache.set(extrasKey, {
+              value: extrasVal,
+              expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
+            });
+          }
+          return extrasVal;
+        };
+
         const [
           shared,
+          extras,
           reportDocs,
-          pushDocs,
-          notifLogDocs,
           backupDocs,
           migrationDocs,
           liveBuffers,
-          bookDocs,
-          newsDocs,
         ] = await Promise.all([
           loadAdminSharedDataset(forceRefresh),
+          loadAdminSharedExtras(forceRefresh),
           safeExtraListIfAdmin<Record<string, unknown>>('question_reports', { pageSize: 200, maxDocs: 400 }),
-          safeExtraListIfAdmin<Record<string, unknown>>('push_subscriptions', { pageSize: 300, maxDocs: 1000 }),
-          safeExtraListIfAdmin<Record<string, unknown>>('notification_logs', { pageSize: 50, maxDocs: 50 }),
           safeExtraListIfAdmin<Record<string, unknown>>('system_backups', { pageSize: 25, maxDocs: 25 }),
           safeExtraListIfAdmin<Record<string, unknown>>('system_migrations', { pageSize: 20, maxDocs: 20 }),
           loadAllDailyAnalyticsBuffers(cfg, env),
-          loadAnalyticsBooksDocs(),
-          loadAnalyticsNewsDocs(),
         ]);
+        const { pushDocs, notifLogDocs, bookDocs, newsDocs } = extras;
 
         const failedCols = [...shared.failedCols, ...extraFailedCols];
         const {
@@ -7277,22 +7308,49 @@ ${
           );
         };
 
-        const [shared, liveBuffers, booksDocs, newsDocs, pushDocs, notifLogDocs] = await Promise.all([
+        const loadAnalyticsExtras = async () => {
+          const extrasKey = `${scopeKey}:shared_extras:${admin.idToken ? 'auth' : 'pub'}`;
+          if ((!isMockedFetchActive() || allowAdminCacheInMock) && !forceRefresh) {
+            const hit = adminReadCache.get(extrasKey);
+            if (hit && hit.expiresAt > Date.now()) {
+              return hit.value as {
+                pushDocs: Array<{ id: string; data: Record<string, unknown> }>;
+                notifLogDocs: Array<{ id: string; data: Record<string, unknown> }>;
+                bookDocs: Array<{ id: string; data: Record<string, unknown> }>;
+                newsDocs: Array<{ id: string; data: Record<string, unknown> }>;
+              };
+            }
+          }
+          const [bList, nList, pList, lList] = await Promise.all([
+            loadBooksSafe(),
+            loadNewsSafe(),
+            isQuotaCooldownActive(cfg)
+              ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>)
+              : listCollection<Record<string, unknown>>(cfg, 'push_subscriptions', { idToken: admin.idToken! }, { pageSize: 300, maxDocs: 1000 }).catch(
+                  () => [] as Array<{ id: string; data: Record<string, unknown> }>
+                ),
+            isQuotaCooldownActive(cfg)
+              ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>)
+              : listCollection<Record<string, unknown>>(cfg, 'notification_logs', { idToken: admin.idToken! }, { pageSize: 50, maxDocs: 50 }).catch(
+                  () => [] as Array<{ id: string; data: Record<string, unknown> }>
+                ),
+          ]);
+          const extrasVal = { bookDocs: bList, newsDocs: nList, pushDocs: pList, notifLogDocs: lList };
+          if (!isMockedFetchActive() || allowAdminCacheInMock) {
+            adminReadCache.set(extrasKey, {
+              value: extrasVal,
+              expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
+            });
+          }
+          return extrasVal;
+        };
+
+        const [shared, liveBuffers, analyticsExtras] = await Promise.all([
           loadAdminSharedDataset(forceRefresh),
           loadAllDailyAnalyticsBuffers(cfg, env),
-          loadBooksSafe(),
-          loadNewsSafe(),
-          isQuotaCooldownActive(cfg)
-            ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>)
-            : listCollection<Record<string, unknown>>(cfg, 'push_subscriptions', { idToken: admin.idToken! }, { pageSize: 300, maxDocs: 1000 }).catch(
-                () => [] as Array<{ id: string; data: Record<string, unknown> }>
-              ),
-          isQuotaCooldownActive(cfg)
-            ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>)
-            : listCollection<Record<string, unknown>>(cfg, 'notification_logs', { idToken: admin.idToken! }, { pageSize: 50, maxDocs: 50 }).catch(
-                () => [] as Array<{ id: string; data: Record<string, unknown> }>
-              ),
+          loadAnalyticsExtras(),
         ]);
+        const { bookDocs: booksDocs, newsDocs, pushDocs, notifLogDocs } = analyticsExtras;
         const {
           siteCfg,
           analyticsDocs: eventDocs,

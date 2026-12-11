@@ -1,4 +1,6 @@
 import type { AppView } from '../components/Navbar';
+import type { BookItem } from '../types';
+import { OFFICIAL_TEXTBOOKS } from '../data/officialBooks';
 import identity from './identity.json';
 import keywordsData from './keywords.json';
 
@@ -42,6 +44,12 @@ const TOOL_KEYWORDS = dedupeKeywords([
 const REVIEWS_KEYWORDS = dedupeKeywords([
   ...keywordsData.byPage.reviews.primaryKeywords,
   ...keywordsData.byPage.reviews.secondaryKeywords,
+]).join(', ');
+
+const BOOKS_KEYWORDS = dedupeKeywords([
+  ...keywordsData.byPage.books.primaryKeywords,
+  ...keywordsData.byPage.books.secondaryKeywords,
+  ...keywordsData.groups.projectIdentity.slice(0, 3),
 ]).join(', ');
 
 export const ROUTE_SEO: Record<AppView, RouteSeoMeta> = {
@@ -95,13 +103,13 @@ export const ROUTE_SEO: Record<AppView, RouteSeoMeta> = {
   },
   books: {
     view: 'books',
-    title: 'مكتبة الكتب والمذكرات الدراسية (PDF) | CROVO SPACE',
+    title: 'مكتبة كتب البرمجة والذكاء الاصطناعي PDF (أولى ثانوي وتانية بكالوريا) | CROVO SPACE',
     description:
-      'تصفح وحمّل مذكرات وكتب برمجة Java وPython والثقافة المالية PDF لطلاب البكالوريا مصر بمكتبة CROVO SPACE.',
-    keywords: LIBRARY_KEYWORDS,
+      'تحميل ومعاينة وتحرير مباشر لجميع كتب البرمجة والذكاء الاصطناعي PDF الرسمية للصف الأول الثانوي والثاني البكالوريا (النسخة العربية ولغات English — الترم الأول والثاني) في مكتبة CROVO SPACE.',
+    keywords: BOOKS_KEYWORDS,
     robots: 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1',
     path: '/books',
-    breadcrumbName: 'مكتبة الكتب والمذكرات',
+    breadcrumbName: 'مكتبة كتب البرمجة والذكاء الاصطناعي',
     indexable: true,
     ogType: 'website',
   },
@@ -156,6 +164,48 @@ export function getCanonicalBase(): string {
     return window.location.origin.replace(/\/+$/, '');
   }
   return CANONICAL_ORIGIN;
+}
+
+function mapBookToSchemaNode(book: BookItem, base: string): Record<string, unknown> {
+  const bookSlug = book.slug || book.id;
+  const bookUrl = `${base}/books?book=${encodeURIComponent(bookSlug)}`;
+  const pdfUrl = book.pdfUrl.startsWith('http') ? book.pdfUrl : `${base}${book.pdfUrl}`;
+  const inLang = book.language === 'en' ? 'en' : 'ar-EG';
+  const gradeLabel =
+    book.grade === 'bac1'
+      ? 'الصف الأول الثانوي (1st Secondary)'
+      : book.grade === 'bac2'
+      ? 'الصف الثاني البكالوريا (2nd Baccalaureate)'
+      : 'أولى وتانية بكالوريا';
+
+  return {
+    '@type': ['Book', 'LearningResource', 'DigitalDocument'],
+    '@id': `${bookUrl}#book`,
+    name: book.title,
+    headline: book.subtitle || book.title,
+    description: book.description,
+    url: bookUrl,
+    mainEntityOfPage: bookUrl,
+    inLanguage: inLang,
+    educationalLevel: gradeLabel,
+    learningResourceType: 'Textbook',
+    encodingFormat: 'application/pdf',
+    fileFormat: 'application/pdf',
+    ...(book.pageCount ? { numberOfPages: book.pageCount } : {}),
+    isAccessibleForFree: true,
+    author: {
+      '@type': 'Person',
+      name: book.author || identity.founder.displayName,
+    },
+    publisher: { '@id': `${base}/#organization` },
+    about: book.topics?.slice(0, 6) || ['البرمجة', 'الذكاء الاصطناعي'],
+    associatedMedia: {
+      '@type': 'MediaObject',
+      contentUrl: pdfUrl,
+      encodingFormat: 'application/pdf',
+      name: book.originalFilename || book.title,
+    },
+  };
 }
 
 export function buildSchemaGraph(view: AppView, baseOrigin = CANONICAL_ORIGIN): Record<string, unknown> | null {
@@ -268,6 +318,29 @@ export function buildSchemaGraph(view: AppView, baseOrigin = CANONICAL_ORIGIN): 
       author: { '@id': `${base}/#developer` },
       publisher: { '@id': `${base}/#organization` },
       description: meta.description,
+    });
+  } else if (view === 'books') {
+    graph.push({
+      '@type': 'CollectionPage',
+      '@id': `${canonicalUrl}#collection`,
+      name: meta.title,
+      description: meta.description,
+      url: canonicalUrl,
+      isPartOf: { '@id': `${base}/#website` },
+      about: {
+        '@type': 'Thing',
+        name: 'كتب البرمجة والذكاء الاصطناعي للبكالوريا المصرية',
+      },
+      mainEntity: {
+        '@type': 'ItemList',
+        name: 'مكتبة كتب البرمجة والذكاء الاصطناعي PDF — CROVO SPACE',
+        numberOfItems: OFFICIAL_TEXTBOOKS.length,
+        itemListElement: OFFICIAL_TEXTBOOKS.map((book, idx) => ({
+          '@type': 'ListItem',
+          position: idx + 1,
+          item: mapBookToSchemaNode(book, base),
+        })),
+      },
     });
   } else if (view === 'reviews' || view === 'tools') {
     graph.push({
@@ -393,4 +466,101 @@ export function applyRouteSeo(view: AppView): void {
   );
 
   upsertDynamicSchemaJsonLd(view, canonicalBase);
+}
+
+export function applyBookSeo(book: BookItem | null, allBooks: BookItem[] = OFFICIAL_TEXTBOOKS): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (!book) {
+    applyRouteSeo('books');
+    const canonicalBase = getCanonicalBase();
+    const id = 'crovo-dynamic-breadcrumb-ld';
+    let script = document.getElementById(id) as HTMLScriptElement | null;
+    if (!script) {
+      script = document.createElement('script');
+      script.id = id;
+      script.type = 'application/ld+json';
+      document.head.appendChild(script);
+    }
+    const baseGraph = buildSchemaGraph('books', canonicalBase);
+    if (baseGraph && Array.isArray((baseGraph as { '@graph'?: unknown[] })['@graph'])) {
+      const graphArr = (baseGraph as { '@graph': Array<Record<string, unknown>> })['@graph'];
+      const collectionNode = graphArr.find((n) => n['@type'] === 'CollectionPage');
+      if (collectionNode) {
+        collectionNode.mainEntity = {
+          '@type': 'ItemList',
+          name: 'مكتبة كتب البرمجة والذكاء الاصطناعي PDF — CROVO SPACE',
+          numberOfItems: allBooks.length,
+          itemListElement: allBooks.map((item, idx) => ({
+            '@type': 'ListItem',
+            position: idx + 1,
+            item: mapBookToSchemaNode(item, canonicalBase),
+          })),
+        };
+      }
+      script.textContent = JSON.stringify(baseGraph);
+    }
+    return;
+  }
+
+  const canonicalBase = getCanonicalBase();
+  const bookSlug = book.slug || book.id;
+  const canonicalUrl = `${canonicalBase}/books?book=${encodeURIComponent(bookSlug)}`;
+  const ogImageUrl = `${canonicalBase}${identity.project.ogImagePath}`;
+  const pageTitle = `${book.title} PDF | مكتبة CROVO SPACE`;
+  const description =
+    book.description ||
+    `تحميل ومعاينة وتحرير مباشر لملف ${book.title} بصيغة PDF عبر مكتبة CROVO SPACE.`;
+  const bookKeywords = dedupeKeywords([
+    book.title,
+    ...(book.topics || []),
+    book.category || '',
+    ...keywordsData.byPage.books.primaryKeywords,
+  ]).join(', ');
+
+  document.title = pageTitle;
+  upsertMeta('name', 'description', description);
+  upsertMeta('name', 'keywords', bookKeywords);
+  upsertMeta('name', 'robots', 'index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1');
+  upsertLink('canonical', canonicalUrl);
+
+  upsertMeta('property', 'og:type', 'book');
+  upsertMeta('property', 'og:site_name', identity.project.name);
+  upsertMeta('property', 'og:title', pageTitle);
+  upsertMeta('property', 'og:description', description);
+  upsertMeta('property', 'og:url', canonicalUrl);
+  upsertMeta('property', 'og:image', ogImageUrl);
+
+  upsertMeta('name', 'twitter:card', 'summary_large_image');
+  upsertMeta('name', 'twitter:title', pageTitle);
+  upsertMeta('name', 'twitter:description', description);
+  upsertMeta('name', 'twitter:image', ogImageUrl);
+
+  const schema = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          { '@type': 'ListItem', position: 1, name: 'CROVO SPACE', item: `${canonicalBase}/` },
+          {
+            '@type': 'ListItem',
+            position: 2,
+            name: 'مكتبة كتب البرمجة والذكاء الاصطناعي',
+            item: `${canonicalBase}/books`,
+          },
+          { '@type': 'ListItem', position: 3, name: book.title, item: canonicalUrl },
+        ],
+      },
+      mapBookToSchemaNode(book, canonicalBase),
+    ],
+  };
+
+  let script = document.getElementById('crovo-dynamic-breadcrumb-ld') as HTMLScriptElement | null;
+  if (!script) {
+    script = document.createElement('script');
+    script.id = 'crovo-dynamic-breadcrumb-ld';
+    script.type = 'application/ld+json';
+    document.head.appendChild(script);
+  }
+  script.textContent = JSON.stringify(schema);
 }

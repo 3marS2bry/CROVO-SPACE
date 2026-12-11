@@ -647,11 +647,17 @@ export const IdrisTutorModal: React.FC<IdrisTutorModalProps> = ({
       streamedReplyRef.current = '';
 
       recordDailyActivity(auth.currentUser?.uid || null);
+      const validGrade =
+        context?.grade === 'bac1' || context?.grade === 'bac2' ? context.grade : undefined;
+      const validSection =
+        context?.subject === 'js' || context?.subject === 'py' || context?.subject === 'fin'
+          ? context.subject
+          : undefined;
       void api
         .trackEvent({
           eventType: 'idris_chat',
-          grade: context?.grade,
-          section: context?.subject,
+          grade: validGrade,
+          section: validSection,
           chapterNum: context?.levelNumber,
         })
         .catch(() => {});

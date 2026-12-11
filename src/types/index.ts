@@ -117,18 +117,36 @@ export interface CommentLessonContext {
   questionKey?: string;
 }
 
+export interface BookChapterEntry {
+  title: string;
+  page?: number;
+  topics?: string[];
+}
+
 export interface BookItem {
   id: string;
+  slug?: string;
   title: string;
+  subtitle?: string;
   description: string;
   grade: 'bac1' | 'bac2' | 'all';
   subject: 'js' | 'py' | 'fin' | 'general';
+  term?: 'full_year' | 'term1' | 'term2';
+  language?: 'ar' | 'en';
   category?: string;
   coverUrl?: string;
   pdfUrl: string;
   fileSize?: string;
+  pageCount?: number;
+  originalFilename?: string;
+  author?: string;
+  curriculumLevel?: string;
+  topics?: string[];
+  chapters?: BookChapterEntry[];
+  isOfficialTextbook?: boolean;
   downloadsCount: number;
   isPublished: boolean;
   sortOrder: number;
   createdAt: string;
+  updatedAt?: string;
 }

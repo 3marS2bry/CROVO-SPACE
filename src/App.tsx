@@ -474,6 +474,13 @@ function AppContent() {
   }, [competitionMode, activeView]);
 
   useEffect(() => {
+    if (
+      activeView === 'books' &&
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).has('book')
+    ) {
+      return;
+    }
     applyRouteSeo(activeView);
   }, [activeView]);
 

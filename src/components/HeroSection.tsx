@@ -260,6 +260,18 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
             <ArrowDown className={`w-3.5 h-3.5 shrink-0 ${competitionMode ? 'text-white/90' : 'text-indigo-500'}`} />
           </button>
 
+          {onOpenBooks && (
+            <button
+              type="button"
+              onClick={onOpenBooks}
+              data-testid="hero-books-library-btn"
+              className="clay-btn py-2.5 px-4 rounded-2xl text-xs sm:text-sm font-black text-indigo-700 flex items-center justify-center gap-2 font-ios cursor-pointer"
+            >
+              <BookOpen className="w-4 h-4 shrink-0 text-indigo-600" />
+              <span>مكتبة كتب البرمجة PDF</span>
+            </button>
+          )}
+
           {!competitionMode && (
             <button
               type="button"

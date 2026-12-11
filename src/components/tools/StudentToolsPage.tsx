@@ -1,5 +1,8 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Code2, FileText, GraduationCap, Lock, Search, Wrench, X } from 'lucide-react';
+import { auth } from '../../firebase';
+import { api } from '../../utils/api';
+import { recordDailyActivity } from '../../utils/streak';
 import {
   STUDENT_TOOLS,
   TOOL_CATEGORIES,
@@ -209,74 +212,22 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
     };
   }, [onActiveToolChange]);
 
-  useEffect(() => {
-    if (resetNonce !== lastResetNonceRef.current) {
-      lastResetNonceRef.current = resetNonce;
-      setActiveToolId(null);
-      setToolRetryKey(0);
-    }
-  }, [resetNonce]);
+  const lastTrackedToolRef = useRef<ToolId | null>(null);
 
   useEffect(() => {
-    const syncFromUrl = () => {
-      setActiveToolId(parseToolFromLocation());
-      setToolRetryKey(0);
-    };
-    window.addEventListener('popstate', syncFromUrl);
-    return () => window.removeEventListener('popstate', syncFromUrl);
-  }, []);
-
-  // Only preload two lightweight, high-frequency study tools sequentially on fast idle devices.
-  // Never auto-preload heavy PDF/image tools or flood bandwidth with all 22 chunks.
-  useEffect(() => {
-    if (activeToolId || isLowBandwidthOrConstrainedDevice()) return;
-    let cancelled = false;
-    const lightweightPopularTools: ToolId[] = ['calculator', 'word-counter'];
-    const doSequentialPreload = async () => {
-      for (const id of lightweightPopularTools) {
-        if (cancelled) return;
-        try {
-          await loadModuleWithRetry(`tool:${id}`, TOOL_LOADERS[id], {
-            devModulePath: TOOL_DEV_MODULES[id],
-            phase: 'preload',
-            maxAttempts: 2,
-          });
-        } catch {
-          // Ignore silent idle prefetch failure; user click handles full retries
-        }
-        if (cancelled) return;
-        await new Promise((r) => window.setTimeout(r, 150));
-      }
-    };
-
-    if (typeof window === 'undefined') return;
-    const win = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    if (typeof win.requestIdleCallback === 'function') {
-      const idleId = win.requestIdleCallback(() => void doSequentialPreload(), {
-        timeout: 1800,
-      });
-      return () => {
-        cancelled = true;
-        win.cancelIdleCallback?.(idleId);
-      };
-    }
-    const timer = window.setTimeout(() => void doSequentialPreload(), 1000);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [activeToolId]);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
     if (activeToolId) {
-      const meta = getToolMeta(activeToolId);
-      document.title = `${meta.name} | أدوات الطالب — CROVO SPACE`;
+      if (lastTrackedToolRef.current === activeToolId) return;
+      lastTrackedToolRef.current = activeToolId;
+      try {
+        const uid = auth.currentUser?.uid || null;
+        void recordDailyActivity(uid);
+        void api.trackEvent({
+          eventType: 'student_tool_use',
+          query: activeToolId,
+        });
+      } catch {}
     } else {
-      document.title = 'أدوات الطالب المجانية — PDF وآلة حاسبة ومبرمجين | CROVO SPACE';
+      lastTrackedToolRef.current = null;
     }
   }, [activeToolId]);
 
@@ -442,7 +393,7 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
   return (
     <section
       data-testid="student-tools-hub"
-      className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-24 space-y-4"
+      className="max-w-6xl mx-auto px-3 sm:px-6 pt-3 pb-10 space-y-4"
       dir="rtl"
     >
       {/* Compact Top Utility Bar */}
@@ -486,16 +437,16 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="ابحث عن أداة (PDF، حاسبة، GPA، JSON، Regex...)"
             data-testid="student-tools-search"
-            className="w-full clay-inset rounded-full py-2 pr-10 pl-9 text-xs sm:text-sm font-bold font-ios text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500 min-h-[40px]"
+            className="w-full clay-inset rounded-full py-2 pr-10 pl-11 text-xs sm:text-sm font-bold font-ios text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500 min-h-[42px]"
           />
           {searchQuery && (
             <button
               type="button"
               aria-label="مسح البحث"
               onClick={() => setSearchQuery('')}
-              className="w-7 h-7 rounded-full clay-btn flex items-center justify-center absolute left-1.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+              className="w-9 h-9 rounded-full clay-btn flex items-center justify-center absolute left-1.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           )}
         </div>

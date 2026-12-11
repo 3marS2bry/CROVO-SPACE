@@ -60,10 +60,10 @@ export const STUDENT_TOOLS: StudentToolMeta[] = [
   // Study & Productivity (7)
   {
     id: 'calculator',
-    name: 'CalcES',
-    description: 'حاسبة علمية بنمط fx-991ES للكسور والجذور والزوايا.',
+    name: 'الحاسبة العلمية',
+    description: 'حاسبة علمية متقدمة للكسور والجذور والتكامل والمشتقات والأعداد المركبة والمصفوفات والإحصاء.',
     category: 'study',
-    tags: ['calculator', 'calces', 'casio', 'fx-991es', 'حاسبة', 'رياضيات', 'علمية'],
+    tags: ['calculator', 'scientific', 'حاسبة', 'رياضيات', 'علمية', 'تكامل', 'مصفوفات'],
   },
   {
     id: 'unit-converter',
