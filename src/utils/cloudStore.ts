@@ -2304,6 +2304,7 @@ const VALID_CLOUD_NEWS_SIZES: Set<NewsSize> = new Set(['sm', 'md', 'lg']);
 function mapNewsDocToRecord(id: string, data: Record<string, unknown>): NewsItemRecord {
   const colorRaw = typeof data.color === 'string' ? data.color : 'indigo';
   const sizeRaw = typeof data.size === 'string' ? data.size : 'md';
+  const isDraft = Boolean(data.isDraft);
   return {
     id,
     title: String(data.title || ''),
@@ -2314,17 +2315,26 @@ function mapNewsDocToRecord(id: string, data: Record<string, unknown>): NewsItem
     displaySeconds: Math.max(0, Math.min(600, Math.round(Number(data.displaySeconds ?? 0)))),
     startsAt: typeof data.startsAt === 'string' && data.startsAt ? data.startsAt : null,
     endsAt: typeof data.endsAt === 'string' && data.endsAt ? data.endsAt : null,
-    isActive: data.isActive !== false,
+    publishedAt: typeof data.publishedAt === 'string' && data.publishedAt ? data.publishedAt : null,
+    isActive: isDraft ? false : data.isActive !== false,
+    isDraft,
+    showInTicker: data.showInTicker !== false,
+    sortOrder: Math.max(0, Math.min(9999, Math.round(Number(data.sortOrder ?? 10)))),
     createdAt: toIsoString(data.createdAt),
     updatedAt: toIsoString(data.updatedAt || data.createdAt),
   };
 }
 
 export function isNewsItemValidClient(
-  item: { isActive: boolean; startsAt?: string | null; endsAt?: string | null },
+  item: { isActive: boolean; isDraft?: boolean; publishedAt?: string | null; startsAt?: string | null; endsAt?: string | null },
   nowMs: number = Date.now()
 ): boolean {
+  if (item.isDraft) return false;
   if (!item.isActive) return false;
+  if (item.publishedAt) {
+    const pubMs = Date.parse(item.publishedAt);
+    if (Number.isFinite(pubMs) && nowMs < pubMs) return false;
+  }
   if (item.startsAt) {
     const startMs = Date.parse(item.startsAt);
     if (Number.isFinite(startMs) && nowMs < startMs) return false;
@@ -2339,7 +2349,12 @@ export function isNewsItemValidClient(
 function sortNewsRecords(items: NewsItemRecord[]): NewsItemRecord[] {
   return [...items].sort((a, b) => {
     if (a.isUrgent !== b.isUrgent) return a.isUrgent ? -1 : 1;
-    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    const orderA = Number(a.sortOrder ?? 10);
+    const orderB = Number(b.sortOrder ?? 10);
+    if (orderA !== orderB) return orderA - orderB;
+    const dateA = Date.parse(a.publishedAt || a.createdAt);
+    const dateB = Date.parse(b.publishedAt || b.createdAt);
+    return dateB - dateA;
   });
 }
 
@@ -2380,9 +2395,7 @@ export async function listAllNewsAdminCloud(): Promise<NewsItemRecord[]> {
   if (!auth.currentUser) return [];
   try {
     const snap = await getDocs(query(collection(db, 'news'), limit(100)));
-    return snap.docs
-      .map((d) => mapNewsDocToRecord(d.id, d.data()))
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return sortNewsRecords(snap.docs.map((d) => mapNewsDocToRecord(d.id, d.data())));
   } catch {
     return [];
   }
@@ -2398,7 +2411,11 @@ export async function createNewsAdminCloud(payload: {
   displaySeconds: number;
   startsAt?: string | null;
   endsAt?: string | null;
+  publishedAt?: string | null;
   isActive: boolean;
+  isDraft?: boolean;
+  showInTicker?: boolean;
+  sortOrder?: number;
 }): Promise<NewsItemRecord> {
   if (!auth.currentUser) {
     throw new Error('يجب تسجيل الدخول بحساب الإدارة أولاً.');
@@ -2409,6 +2426,10 @@ export async function createNewsAdminCloud(payload: {
   if (title.length < 2 || content.length < 2) {
     throw new Error('عنوان الخبر والمحتوى مطلوبان.');
   }
+  const isDraft = Boolean(payload.isDraft);
+  const isActive = isDraft ? false : payload.isActive !== false;
+  const sortOrder = Math.max(0, Math.min(9999, Math.round(Number(payload.sortOrder ?? 10))));
+  const showInTicker = payload.showInTicker !== false;
   const docBody: Record<string, unknown> = {
     id,
     title,
@@ -2417,10 +2438,16 @@ export async function createNewsAdminCloud(payload: {
     size: VALID_CLOUD_NEWS_SIZES.has(payload.size) ? payload.size : 'md',
     isUrgent: Boolean(payload.isUrgent),
     displaySeconds: Math.max(0, Math.min(600, Math.round(Number(payload.displaySeconds || 0)))),
-    isActive: payload.isActive !== false,
+    isActive,
+    isDraft,
+    showInTicker,
+    sortOrder,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+  if (payload.publishedAt && payload.publishedAt.trim()) {
+    docBody.publishedAt = payload.publishedAt.trim().slice(0, 64);
+  }
   if (payload.startsAt && payload.startsAt.trim()) {
     docBody.startsAt = payload.startsAt.trim().slice(0, 64);
   }
@@ -2439,7 +2466,11 @@ export async function createNewsAdminCloud(payload: {
     displaySeconds: docBody.displaySeconds as number,
     startsAt: typeof docBody.startsAt === 'string' ? docBody.startsAt : null,
     endsAt: typeof docBody.endsAt === 'string' ? docBody.endsAt : null,
-    isActive: docBody.isActive as boolean,
+    publishedAt: typeof docBody.publishedAt === 'string' ? docBody.publishedAt : null,
+    isActive,
+    isDraft,
+    showInTicker,
+    sortOrder,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
@@ -2456,7 +2487,11 @@ export async function updateNewsAdminCloud(
     displaySeconds: number;
     startsAt: string | null;
     endsAt: string | null;
+    publishedAt: string | null;
     isActive: boolean;
+    isDraft: boolean;
+    showInTicker: boolean;
+    sortOrder: number;
   }>
 ): Promise<void> {
   if (!auth.currentUser || !isValidFirestoreId(id)) return;
@@ -2464,6 +2499,12 @@ export async function updateNewsAdminCloud(
   const snap = await getDoc(ref);
   if (!snap.exists()) return;
   const prev = snap.data();
+  const nextIsDraft = payload.isDraft !== undefined ? Boolean(payload.isDraft) : Boolean(prev.isDraft);
+  const nextIsActive = nextIsDraft
+    ? false
+    : typeof payload.isActive === 'boolean'
+    ? payload.isActive
+    : prev.isActive !== false;
   const nextDoc: Record<string, unknown> = {
     id,
     title: (typeof payload.title === 'string' ? payload.title : String(prev.title || '')).trim().slice(0, 180),
@@ -2485,12 +2526,23 @@ export async function updateNewsAdminCloud(
       payload.displaySeconds !== undefined
         ? Math.max(0, Math.min(600, Math.round(Number(payload.displaySeconds || 0))))
         : Math.max(0, Math.min(600, Math.round(Number(prev.displaySeconds || 0)))),
-    isActive: typeof payload.isActive === 'boolean' ? payload.isActive : prev.isActive !== false,
+    isActive: nextIsActive,
+    isDraft: nextIsDraft,
+    showInTicker:
+      payload.showInTicker !== undefined ? Boolean(payload.showInTicker) : prev.showInTicker !== false,
+    sortOrder:
+      payload.sortOrder !== undefined
+        ? Math.max(0, Math.min(9999, Math.round(Number(payload.sortOrder || 0))))
+        : Math.max(0, Math.min(9999, Math.round(Number(prev.sortOrder ?? 10)))),
     createdAt: prev.createdAt || serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+  const nextPublishedAt = payload.publishedAt !== undefined ? payload.publishedAt : prev.publishedAt;
   const nextStartsAt = payload.startsAt !== undefined ? payload.startsAt : prev.startsAt;
   const nextEndsAt = payload.endsAt !== undefined ? payload.endsAt : prev.endsAt;
+  if (typeof nextPublishedAt === 'string' && nextPublishedAt.trim()) {
+    nextDoc.publishedAt = nextPublishedAt.trim().slice(0, 64);
+  }
   if (typeof nextStartsAt === 'string' && nextStartsAt.trim()) {
     nextDoc.startsAt = nextStartsAt.trim().slice(0, 64);
   }
@@ -2553,7 +2605,7 @@ export async function listAllBooksAdminCloud(): Promise<BookItem[]> {
 export async function createBookAdminCloud(payload: {
   id?: string;
   title: string;
-  description: string;
+  description?: string;
   grade: BookItem['grade'];
   subject: BookItem['subject'];
   category?: string;
@@ -2565,15 +2617,19 @@ export async function createBookAdminCloud(payload: {
 }): Promise<BookItem> {
   if (!auth.currentUser) throw new Error('يلزم تسجيل الدخول بحساب الإدارة أولاً.');
   const id = payload.id && isValidFirestoreId(payload.id) ? payload.id : generateCloudId('book');
+  const normalizedPdfUrl = payload.pdfUrl.trim();
+  if (normalizedPdfUrl.startsWith('data:application/pdf;base64,') && normalizedPdfUrl.length > 760_000) {
+    throw new Error('لا يمكن حفظ ملف PDF كبير مباشرة في مستند Firestore بدون رفعه عبر الخادم (R2).');
+  }
   const docBody: Record<string, unknown> = {
     id,
     title: payload.title.trim().slice(0, 180),
-    description: payload.description.trim().slice(0, 1200),
+    description: (payload.description || '').trim().slice(0, 1200),
     grade: payload.grade,
     subject: payload.subject,
     category: (payload.category || '').trim().slice(0, 60),
     coverUrl: (payload.coverUrl || '').trim().slice(0, 220000),
-    pdfUrl: payload.pdfUrl.trim().slice(0, 760000),
+    pdfUrl: normalizedPdfUrl,
     fileSize: (payload.fileSize || '').trim().slice(0, 32),
     downloadsCount: 0,
     isPublished: Boolean(payload.isPublished),
@@ -2605,6 +2661,14 @@ export async function updateBookAdminCloud(
   const snap = await getDoc(ref);
   if (!snap.exists()) return;
   const prev = snap.data() as Record<string, unknown>;
+  const resolvedPdfUrl = (
+    payload.pdfUrl && !payload.pdfUrl.startsWith('/api/books/')
+      ? payload.pdfUrl
+      : String(prev.pdfUrl || '')
+  ).trim();
+  if (resolvedPdfUrl.startsWith('data:application/pdf;base64,') && resolvedPdfUrl.length > 760_000) {
+    throw new Error('لا يمكن حفظ ملف PDF كبير مباشرة في مستند Firestore بدون رفعه عبر الخادم (R2).');
+  }
   const nextDoc: Record<string, unknown> = {
     id,
     title: (payload.title !== undefined ? payload.title : String(prev.title || '')).trim().slice(0, 180),
@@ -2617,13 +2681,7 @@ export async function updateBookAdminCloud(
     coverUrl: (payload.coverUrl !== undefined ? payload.coverUrl : String(prev.coverUrl || ''))
       .trim()
       .slice(0, 220000),
-    pdfUrl: (
-      payload.pdfUrl && !payload.pdfUrl.startsWith('/api/books/')
-        ? payload.pdfUrl
-        : String(prev.pdfUrl || '')
-    )
-      .trim()
-      .slice(0, 760000),
+    pdfUrl: resolvedPdfUrl,
     fileSize: (payload.fileSize !== undefined ? payload.fileSize : String(prev.fileSize || '')).trim().slice(0, 32),
     downloadsCount: Math.max(0, Number(prev.downloadsCount || 0)),
     isPublished: typeof payload.isPublished === 'boolean' ? payload.isPublished : prev.isPublished !== false,

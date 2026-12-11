@@ -945,8 +945,14 @@ export function computeBitwiseOp(a: bigint, b: bigint, op: BitwiseOp): bigint {
     case 'XOR':
       return a ^ b;
     case '<<':
+      if (b < 0n || b > 10_000n) {
+        throw new Error('قيمة الإزاحة يجب أن تكون بين 0 و 10000 بت');
+      }
       return a << b;
     case '>>':
+      if (b < 0n || b > 10_000n) {
+        throw new Error('قيمة الإزاحة يجب أن تكون بين 0 و 10000 بت');
+      }
       return a >> b;
   }
 }
@@ -1471,3 +1477,669 @@ export function calcSurd(x: number): { neg: boolean; a: number; b: number; c: nu
   const g = gcd(out, d);
   return { neg, a: out / g, b: nn, c: d / g };
 }
+
+// ============================================================================
+// 17. Touch Image Editor Geometry Helpers
+// ============================================================================
+export type ImageCropRatio = 'free' | '1:1' | '4:3' | '16:9' | '3:4';
+
+export function clampImageZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.max(0.5, Math.min(5, Math.round(zoom * 1000) / 1000));
+}
+
+export function clampImagePan(
+  panX: number,
+  panY: number,
+  maxOffset = 1200
+): { x: number; y: number } {
+  const safeX = Number.isFinite(panX) ? Math.max(-maxOffset, Math.min(maxOffset, panX)) : 0;
+  const safeY = Number.isFinite(panY) ? Math.max(-maxOffset, Math.min(maxOffset, panY)) : 0;
+  return { x: Math.round(safeX * 10) / 10, y: Math.round(safeY * 10) / 10 };
+}
+
+export function computeCropFrameBox(
+  containerW: number,
+  containerH: number,
+  ratio: ImageCropRatio
+): { x: number; y: number; width: number; height: number } {
+  const w = Math.max(40, containerW);
+  const h = Math.max(40, containerH);
+  const padFactor = 0.86;
+  if (ratio === 'free') {
+    const bw = Math.round(w * padFactor);
+    const bh = Math.round(h * padFactor);
+    return {
+      x: Math.round((w - bw) / 2),
+      y: Math.round((h - bh) / 2),
+      width: bw,
+      height: bh,
+    };
+  }
+  const [rw, rh] = ratio.split(':').map(Number);
+  const targetRatio = rw / rh;
+  let bw = w * padFactor;
+  let bh = bw / targetRatio;
+  if (bh > h * padFactor) {
+    bh = h * padFactor;
+    bw = bh * targetRatio;
+  }
+  return {
+    x: Math.round((w - bw) / 2),
+    y: Math.round((h - bh) / 2),
+    width: Math.round(bw),
+    height: Math.round(bh),
+  };
+}
+
+// ============================================================================
+// 18. Extended Scientific Calculator AST & Multi-Mode Math Engines (No eval)
+// ============================================================================
+const EXT_CALC_CONSTANTS = new Set(['pi', 'π', 'e', 'Ans', 'Ran#']);
+const EXT_CALC_FUNCS = new Set([
+  'sin',
+  'cos',
+  'tan',
+  'asin',
+  'acos',
+  'atan',
+  'sinh',
+  'cosh',
+  'tanh',
+  'asinh',
+  'acosh',
+  'atanh',
+  'sqrt',
+  '√',
+  'cbrt',
+  '∛',
+  'nthroot',
+  'abs',
+  'log',
+  'ln',
+  'loga',
+  'logbase',
+  'exp',
+  'npr',
+  'ncr',
+]);
+
+type SciLexToken =
+  | { type: 'num'; value: number }
+  | { type: 'ident'; value: string }
+  | { type: 'op'; value: string }
+  | { type: 'paren'; value: '(' | ')' | ',' };
+
+function lexSciExpression(raw: string): SciLexToken[] {
+  const src = raw
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-')
+    .replace(/²/g, '^2')
+    .replace(/³/g, '^3')
+    .replace(/⁻¹/g, '^(-1)')
+    .replace(/sin⁻¹/g, 'asin')
+    .replace(/cos⁻¹/g, 'acos')
+    .replace(/tan⁻¹/g, 'atan')
+    .trim();
+
+  const out: SciLexToken[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (/[0-9.]/.test(ch)) {
+      let s = '';
+      while (i < src.length && /[0-9.]/.test(src[i])) {
+        s += src[i++];
+      }
+      if ((s.match(/\./g) || []).length > 1 || s === '.') throw new CalcSynErr();
+      out.push({ type: 'num', value: parseFloat(s) });
+      continue;
+    }
+    if (ch === 'π' || ch === '√' || ch === '∛') {
+      out.push({ type: 'ident', value: ch });
+      i++;
+      continue;
+    }
+    if (/[A-Za-z]/.test(ch)) {
+      let id = '';
+      while (i < src.length && /[A-Za-z0-9_#]/.test(src[i])) {
+        id += src[i++];
+      }
+      if (id.length > 1 && /^[A-Za-z]+$/.test(id)) {
+        const lower = id.toLowerCase();
+        if (lower === 'pi' || lower === 'ans' || lower === 'ran#' || EXT_CALC_FUNCS.has(lower)) {
+          out.push({
+            type: 'ident',
+            value: lower === 'ans' ? 'Ans' : lower === 'ran#' ? 'Ran#' : lower,
+          });
+          continue;
+        }
+        // Single-letter implicit variables like xy -> x * y
+        if (id.split('').every((c) => /^[A-Fa-fXYMxy]$/.test(c))) {
+          for (const letter of id) {
+            out.push({ type: 'ident', value: letter });
+          }
+          continue;
+        }
+      }
+      const lowerId = id.toLowerCase();
+      if (lowerId === 'ans') out.push({ type: 'ident', value: 'Ans' });
+      else if (lowerId === 'ran#') out.push({ type: 'ident', value: 'Ran#' });
+      else if (EXT_CALC_FUNCS.has(lowerId)) out.push({ type: 'ident', value: lowerId });
+      else out.push({ type: 'ident', value: id });
+      continue;
+    }
+    if (ch === '(' || ch === ')' || ch === ',') {
+      out.push({ type: 'paren', value: ch });
+      i++;
+      continue;
+    }
+    if ('+-*/^!%'.includes(ch)) {
+      out.push({ type: 'op', value: ch });
+      i++;
+      continue;
+    }
+    throw new CalcSynErr();
+  }
+  return out;
+}
+
+export function extractFormulaVariables(expression: string): string[] {
+  try {
+    const lexed = lexSciExpression(expression);
+    const found = new Set<string>();
+    for (const tok of lexed) {
+      if (tok.type === 'ident') {
+        const upper = tok.value.toUpperCase();
+        if (
+          !EXT_CALC_CONSTANTS.has(tok.value) &&
+          !EXT_CALC_FUNCS.has(tok.value.toLowerCase()) &&
+          (CALC_VARS as readonly string[]).includes(upper)
+        ) {
+          found.add(upper);
+        }
+      }
+    }
+    return Array.from(found);
+  } catch {
+    return [];
+  }
+}
+
+export function sciEvalString(
+  expression: string,
+  options: { angleMode: CalcAngleMode; ans?: number; vars?: Record<string, number> }
+): number {
+  const toks = lexSciExpression(expression);
+  if (toks.length === 0) throw new CalcSynErr();
+  const rad = { D: Math.PI / 180, R: 1, G: Math.PI / 200 }[options.angleMode];
+  const ans = options.ans ?? 0;
+  const vars = options.vars ?? {};
+
+  let pos = 0;
+  const peek = () => toks[pos];
+  const consume = () => toks[pos++];
+
+  const factInt = (v: number): number => {
+    if (v < 0 || !Number.isInteger(v) || v > 170) throw new CalcMathErr();
+    let r = 1;
+    for (let k = 2; k <= v; k++) r *= k;
+    return r;
+  };
+
+  const trigSafe = (fn: (a: number) => number, v: number, kind: 'sin' | 'cos' | 'tan'): number => {
+    if (options.angleMode === 'D') {
+      const m = ((v % 360) + 360) % 360;
+      if (kind === 'sin' && (m === 0 || m === 180)) return 0;
+      if (kind === 'sin' && m === 90) return 1;
+      if (kind === 'sin' && m === 270) return -1;
+      if (kind === 'cos' && (m === 90 || m === 270)) return 0;
+      if (kind === 'cos' && m === 0) return 1;
+      if (kind === 'cos' && m === 180) return -1;
+      if (kind === 'tan' && (m === 0 || m === 180)) return 0;
+      if (kind === 'tan' && (m === 90 || m === 270)) throw new CalcMathErr();
+      if (kind === 'tan' && (m === 45 || m === 225)) return 1;
+      if (kind === 'tan' && (m === 135 || m === 315)) return -1;
+    }
+    const r = fn(v * rad);
+    return Math.abs(r) < 1e-15 ? 0 : r;
+  };
+
+  const callFunc = (name: string, args: number[]): number => {
+    const n = name.toLowerCase();
+    if (args.length === 0) throw new CalcSynErr();
+    const v = args[0];
+    switch (n) {
+      case 'sin':
+        return trigSafe(Math.sin, v, 'sin');
+      case 'cos':
+        return trigSafe(Math.cos, v, 'cos');
+      case 'tan':
+        return trigSafe(Math.tan, v, 'tan');
+      case 'asin':
+        if (Math.abs(v) > 1) throw new CalcMathErr();
+        return Math.asin(v) / rad;
+      case 'acos':
+        if (Math.abs(v) > 1) throw new CalcMathErr();
+        return Math.acos(v) / rad;
+      case 'atan':
+        return Math.atan(v) / rad;
+      case 'sinh':
+        return Math.sinh(v);
+      case 'cosh':
+        return Math.cosh(v);
+      case 'tanh':
+        return Math.tanh(v);
+      case 'asinh':
+        return Math.asinh(v);
+      case 'acosh':
+        if (v < 1) throw new CalcMathErr();
+        return Math.acosh(v);
+      case 'atanh':
+        if (Math.abs(v) >= 1) throw new CalcMathErr();
+        return Math.atanh(v);
+      case 'sqrt':
+      case '√':
+        if (v < 0) throw new CalcMathErr();
+        return Math.sqrt(v);
+      case 'cbrt':
+      case '∛':
+        return Math.cbrt(v);
+      case 'nthroot': {
+        if (args.length !== 2) throw new CalcSynErr();
+        const root = args[0];
+        const x = args[1];
+        if (root === 0) throw new CalcMathErr();
+        if (x < 0) {
+          if (Number.isInteger(root) && Math.abs(root) % 2 === 1) {
+            return -Math.pow(-x, 1 / root);
+          }
+          throw new CalcMathErr();
+        }
+        return Math.pow(x, 1 / root);
+      }
+      case 'abs':
+        return Math.abs(v);
+      case 'log':
+        if (v <= 0) throw new CalcMathErr();
+        return Math.log10(v);
+      case 'ln':
+        if (v <= 0) throw new CalcMathErr();
+        return Math.log(v);
+      case 'loga':
+      case 'logbase': {
+        if (args.length !== 2) throw new CalcSynErr();
+        const [base, val] = args;
+        if (base <= 0 || base === 1 || val <= 0) throw new CalcMathErr();
+        return Math.log(val) / Math.log(base);
+      }
+      case 'exp':
+        return Math.exp(v);
+      case 'npr': {
+        if (args.length !== 2) throw new CalcSynErr();
+        const [nn, r] = args;
+        if (!Number.isInteger(nn) || !Number.isInteger(r) || r < 0 || r > nn) throw new CalcMathErr();
+        let res = 1;
+        for (let k = 0; k < r; k++) res *= nn - k;
+        return res;
+      }
+      case 'ncr': {
+        if (args.length !== 2) throw new CalcSynErr();
+        const [nn, r0] = args;
+        if (!Number.isInteger(nn) || !Number.isInteger(r0) || r0 < 0 || r0 > nn) throw new CalcMathErr();
+        const r = Math.min(r0, nn - r0);
+        let res = 1;
+        for (let k = 1; k <= r; k++) res = (res * (nn - r + k)) / k;
+        return Math.round(res);
+      }
+      default:
+        throw new CalcSynErr();
+    }
+  };
+
+  const startsImplicit = (tok: SciLexToken | undefined): boolean => {
+    if (!tok) return false;
+    return tok.type === 'num' || tok.type === 'ident' || (tok.type === 'paren' && tok.value === '(');
+  };
+
+  function parseAddSub(): number {
+    let val = parseMulDiv();
+    while (peek()?.type === 'op' && (peek()!.value === '+' || peek()!.value === '-')) {
+      const op = consume().value;
+      const right = parseMulDiv();
+      val = op === '+' ? val + right : val - right;
+    }
+    return val;
+  }
+
+  function parseMulDiv(): number {
+    let val = parseUnary();
+    while (true) {
+      const nextTok = peek();
+      if (nextTok?.type === 'op' && (nextTok.value === '*' || nextTok.value === '/')) {
+        const op = consume().value;
+        const right = parseUnary();
+        if (op === '/') {
+          if (right === 0) throw new CalcMathErr();
+          val /= right;
+        } else {
+          val *= right;
+        }
+      } else if (startsImplicit(nextTok)) {
+        val *= parseUnary();
+      } else {
+        break;
+      }
+    }
+    return val;
+  }
+
+  function parseUnary(): number {
+    const t = peek();
+    if (t?.type === 'op' && (t.value === '+' || t.value === '-')) {
+      const op = consume().value;
+      const right = parseUnary();
+      return op === '-' ? -right : right;
+    }
+    return parsePow();
+  }
+
+  function parsePow(): number {
+    let base = parsePostfix();
+    if (peek()?.type === 'op' && peek()!.value === '^') {
+      consume();
+      const exp = parseUnary();
+      if (base === 0 && exp <= 0) throw new CalcMathErr();
+      const res = Math.pow(base, exp);
+      if (Number.isNaN(res)) throw new CalcMathErr();
+      base = res;
+    }
+    return base;
+  }
+
+  function parsePostfix(): number {
+    let val = parsePrimary();
+    while (peek()?.type === 'op' && (peek()!.value === '!' || peek()!.value === '%')) {
+      const op = consume().value;
+      if (op === '!') {
+        val = factInt(val);
+      } else {
+        val = val / 100;
+      }
+    }
+    return val;
+  }
+
+  function parsePrimary(): number {
+    const tok = consume();
+    if (!tok) throw new CalcSynErr();
+    if (tok.type === 'num') return tok.value;
+    if (tok.type === 'paren' && tok.value === '(') {
+      const v = parseAddSub();
+      const close = consume();
+      if (!close || close.type !== 'paren' || close.value !== ')') throw new CalcSynErr();
+      return v;
+    }
+    if (tok.type === 'ident') {
+      const rawName = String(tok.value);
+      const lower = rawName.toLowerCase();
+      if (lower === 'pi' || rawName === 'π') return Math.PI;
+      if (rawName === 'e') return Math.E;
+      if (rawName === 'Ans') return ans;
+      if (rawName === 'Ran#') return Math.random();
+
+      if (EXT_CALC_FUNCS.has(lower)) {
+        const nextTok = peek();
+        if (nextTok?.type === 'paren' && nextTok.value === '(') {
+          consume();
+          const args: number[] = [parseAddSub()];
+          while (peek()?.type === 'paren' && peek()!.value === ',') {
+            consume();
+            args.push(parseAddSub());
+          }
+          const close = consume();
+          if (!close || close.type !== 'paren' || close.value !== ')') throw new CalcSynErr();
+          return callFunc(lower, args);
+        }
+        if (rawName === '√' || rawName === '∛') {
+          const v = parsePrimary();
+          return callFunc(lower, [v]);
+        }
+        throw new CalcSynErr();
+      }
+
+      const upper = rawName.toUpperCase();
+      if ((CALC_VARS as readonly string[]).includes(upper)) {
+        return vars[upper] ?? vars[rawName] ?? 0;
+      }
+      throw new CalcSynErr();
+    }
+    throw new CalcSynErr();
+  }
+
+  const out = parseAddSub();
+  if (pos < toks.length) throw new CalcSynErr();
+  if (!Number.isFinite(out)) throw new CalcMathErr();
+  return out;
+}
+
+export function computeNumericalDerivative(
+  expr: string,
+  xVal: number,
+  options: { angleMode: CalcAngleMode; ans?: number; vars?: Record<string, number> }
+): number {
+  if (!Number.isFinite(xVal)) throw new CalcMathErr();
+  const h = 1e-5 * Math.max(1, Math.abs(xVal));
+  const f = (x: number) =>
+    sciEvalString(expr, {
+      ...options,
+      vars: { ...(options.vars || {}), X: x, x },
+    });
+  const d = (f(xVal + h) - f(xVal - h)) / (2 * h);
+  if (!Number.isFinite(d)) throw new CalcMathErr();
+  return Math.abs(d) < 1e-12 ? 0 : d;
+}
+
+export function computeDefiniteIntegral(
+  expr: string,
+  lower: number,
+  upper: number,
+  options: { angleMode: CalcAngleMode; ans?: number; vars?: Record<string, number> }
+): number {
+  if (!Number.isFinite(lower) || !Number.isFinite(upper)) throw new CalcMathErr();
+  if (lower === upper) return 0;
+  const n = 200; // even number of Simpson intervals
+  const h = (upper - lower) / n;
+  const f = (x: number) =>
+    sciEvalString(expr, {
+      ...options,
+      vars: { ...(options.vars || {}), X: x, x },
+    });
+  let sum = f(lower) + f(upper);
+  for (let i = 1; i < n; i++) {
+    const x = lower + i * h;
+    sum += (i % 2 === 0 ? 2 : 4) * f(x);
+  }
+  const res = (h / 3) * sum;
+  if (!Number.isFinite(res)) throw new CalcMathErr();
+  return Math.abs(res) < 1e-12 ? 0 : res;
+}
+
+// Complex Numbers
+export interface ComplexVal {
+  re: number;
+  im: number;
+}
+
+export function complexAdd(a: ComplexVal, b: ComplexVal): ComplexVal {
+  return { re: a.re + b.re, im: a.im + b.im };
+}
+export function complexSub(a: ComplexVal, b: ComplexVal): ComplexVal {
+  return { re: a.re - b.re, im: a.im - b.im };
+}
+export function complexMul(a: ComplexVal, b: ComplexVal): ComplexVal {
+  return {
+    re: a.re * b.re - a.im * b.im,
+    im: a.re * b.im + a.im * b.re,
+  };
+}
+export function complexDiv(a: ComplexVal, b: ComplexVal): ComplexVal {
+  const denom = b.re * b.re + b.im * b.im;
+  if (denom === 0) throw new CalcMathErr();
+  return {
+    re: (a.re * b.re + a.im * b.im) / denom,
+    im: (a.im * b.re - a.re * b.im) / denom,
+  };
+}
+export function complexConj(a: ComplexVal): ComplexVal {
+  return { re: a.re, im: -a.im };
+}
+export function complexMag(a: ComplexVal): number {
+  return Math.hypot(a.re, a.im);
+}
+export function complexArg(a: ComplexVal, angleMode: CalcAngleMode = 'D'): number {
+  const rad = Math.atan2(a.im, a.re);
+  if (angleMode === 'R') return rad;
+  if (angleMode === 'G') return (rad * 200) / Math.PI;
+  return (rad * 180) / Math.PI;
+}
+
+// Matrix (2x2 & 3x3)
+export type NumMatrix = number[][];
+
+export function matrixAdd(a: NumMatrix, b: NumMatrix): NumMatrix {
+  return a.map((row, i) => row.map((v, j) => v + (b[i]?.[j] ?? 0)));
+}
+export function matrixSub(a: NumMatrix, b: NumMatrix): NumMatrix {
+  return a.map((row, i) => row.map((v, j) => v - (b[i]?.[j] ?? 0)));
+}
+export function matrixMul(a: NumMatrix, b: NumMatrix): NumMatrix {
+  const n = a.length;
+  const m = b[0]?.length ?? n;
+  const kLen = b.length;
+  const out: NumMatrix = Array.from({ length: n }, () => Array(m).fill(0));
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < m; j++) {
+      let s = 0;
+      for (let k = 0; k < kLen; k++) s += a[i][k] * b[k][j];
+      out[i][j] = Math.abs(s) < 1e-12 ? 0 : s;
+    }
+  }
+  return out;
+}
+export function matrixTranspose(a: NumMatrix): NumMatrix {
+  const rows = a.length;
+  const cols = a[0]?.length ?? 0;
+  return Array.from({ length: cols }, (_, j) =>
+    Array.from({ length: rows }, (__, i) => a[i][j])
+  );
+}
+export function matrixDet(a: NumMatrix): number {
+  if (a.length === 2 && a[0].length === 2) {
+    return a[0][0] * a[1][1] - a[0][1] * a[1][0];
+  }
+  if (a.length === 3 && a[0].length === 3) {
+    return (
+      a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+      a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+      a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+    );
+  }
+  throw new CalcMathErr();
+}
+export function matrixInverse(a: NumMatrix): NumMatrix {
+  const det = matrixDet(a);
+  if (Math.abs(det) < 1e-12) throw new CalcMathErr();
+  if (a.length === 2) {
+    return [
+      [a[1][1] / det, -a[0][1] / det],
+      [-a[1][0] / det, a[0][0] / det],
+    ];
+  }
+  const c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+  const c01 = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]);
+  const c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+  const c10 = -(a[0][1] * a[2][2] - a[0][2] * a[2][1]);
+  const c11 = a[0][0] * a[2][2] - a[0][2] * a[2][0];
+  const c12 = -(a[0][0] * a[2][1] - a[0][1] * a[2][0]);
+  const c20 = a[0][1] * a[1][2] - a[0][2] * a[1][1];
+  const c21 = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]);
+  const c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+  return [
+    [c00 / det, c10 / det, c20 / det],
+    [c01 / det, c11 / det, c21 / det],
+    [c02 / det, c12 / det, c22 / det],
+  ];
+}
+
+// Vector (2D / 3D)
+export function vectorDot(a: number[], b: number[]): number {
+  return a.reduce((acc, v, i) => acc + v * (b[i] ?? 0), 0);
+}
+export function vectorMag(a: number[]): number {
+  return Math.hypot(...a);
+}
+export function vectorCross(a: number[], b: number[]): [number, number, number] {
+  const ax = a[0] ?? 0;
+  const ay = a[1] ?? 0;
+  const az = a[2] ?? 0;
+  const bx = b[0] ?? 0;
+  const by = b[1] ?? 0;
+  const bz = b[2] ?? 0;
+  return [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
+}
+export function vectorAngle(a: number[], b: number[], angleMode: CalcAngleMode = 'D'): number {
+  const ma = vectorMag(a);
+  const mb = vectorMag(b);
+  if (ma === 0 || mb === 0) throw new CalcMathErr();
+  const cosTheta = Math.max(-1, Math.min(1, vectorDot(a, b) / (ma * mb)));
+  const rad = Math.acos(cosTheta);
+  if (angleMode === 'R') return rad;
+  if (angleMode === 'G') return (rad * 200) / Math.PI;
+  return (rad * 180) / Math.PI;
+}
+
+// 1-Variable Statistics
+export interface SciStatsSummary {
+  count: number;
+  sum: number;
+  mean: number;
+  popStdDev: number;
+  sampleStdDev: number;
+  sampleVariance: number;
+  min: number;
+  median: number;
+  max: number;
+}
+
+export function computeStatsSummary(values: number[]): SciStatsSummary | null {
+  const clean = values.filter((v) => Number.isFinite(v));
+  const n = clean.length;
+  if (n === 0) return null;
+  const sum = clean.reduce((a, b) => a + b, 0);
+  const mean = sum / n;
+  const sqDiff = clean.reduce((a, v) => a + (v - mean) ** 2, 0);
+  const popStdDev = Math.sqrt(sqDiff / n);
+  const sampleVariance = n > 1 ? sqDiff / (n - 1) : 0;
+  const sampleStdDev = Math.sqrt(sampleVariance);
+  const sorted = [...clean].sort((a, b) => a - b);
+  const median =
+    n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  return {
+    count: n,
+    sum,
+    mean,
+    popStdDev,
+    sampleStdDev,
+    sampleVariance,
+    min: sorted[0],
+    median,
+    max: sorted[n - 1],
+  };
+}
+

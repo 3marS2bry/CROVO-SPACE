@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   BookMarked,
   BookOpen,
   Flame,
@@ -21,10 +22,13 @@ interface NavbarProps {
   onSelectView: (view: AppView) => void;
   onOpenHelp: () => void;
   onOpenIdris?: () => void;
+  onOpenNotifications?: () => void;
   xp: number;
   level: number;
-  urgentNewsCount?: number;
+  unreadNewsCount?: number;
+  unreadNotificationCount?: number;
   competitionMode?: boolean;
+  hideBottomDock?: boolean;
 }
 
 const IdrisOutlineAiIcon: React.FC = () => (
@@ -48,32 +52,39 @@ export const Navbar: React.FC<NavbarProps> = ({
   onSelectView,
   onOpenHelp,
   onOpenIdris,
+  onOpenNotifications,
   xp,
   level,
-  urgentNewsCount = 0,
+  unreadNewsCount = 0,
+  unreadNotificationCount = 0,
   competitionMode = false,
+  hideBottomDock = false,
 }) => {
   const { user, openAuthModal, logout } = useAuth();
-  const [streakDays, setStreakDays] = useState<number>(() => getStreakState().currentStreak);
+  const [streakDays, setStreakDays] = useState<number>(() => getStreakState(user?.id).currentStreak);
   const [dockVisible, setDockVisible] = useState(true);
   const lastScrollYRef = useRef<number>(typeof window !== 'undefined' ? window.scrollY : 0);
 
   useEffect(() => {
-    const syncStreak = () => setStreakDays(getStreakState().currentStreak);
+    setStreakDays(getStreakState(user?.id).currentStreak);
+  }, [user?.id]);
+
+  useEffect(() => {
+    const syncStreak = () => setStreakDays(getStreakState(user?.id).currentStreak);
     window.addEventListener('crovo:streak-updated', syncStreak);
     window.addEventListener('storage', syncStreak);
     return () => {
       window.removeEventListener('crovo:streak-updated', syncStreak);
       window.removeEventListener('storage', syncStreak);
     };
-  }, []);
+  }, [user?.id]);
 
   useEffect(() => {
     setDockVisible(true);
   }, [activeView]);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || activeView === 'admin') return;
+    if (typeof window === 'undefined' || activeView === 'admin' || hideBottomDock) return;
     let rafId = 0;
 
     const updateDockOnScroll = () => {
@@ -110,7 +121,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       window.removeEventListener('scroll', handleScroll);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [activeView]);
+  }, [activeView, hideBottomDock]);
 
   type NavItemDef = {
     key: AppView;
@@ -171,7 +182,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     label: 'الأخبار والتنبيهات',
     shortLabel: 'الأخبار',
     icon: <Newspaper className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />,
-    badge: urgentNewsCount > 0,
+    badge: unreadNewsCount > 0,
   };
 
   const navItems: NavItemDef[] = competitionMode
@@ -219,12 +230,12 @@ export const Navbar: React.FC<NavbarProps> = ({
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div
               data-testid="nav-streak-pill"
-              title={`سلسلة الأيام المتتالية: ${streakDays} أيام`}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-full clay-inset text-xs font-bold text-amber-700 font-ios bg-amber-50/80 border border-amber-200/60 cursor-help"
+              title={`سلسلة المواظبة اليومية: ${streakDays} أيام`}
+              className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-full clay-inset text-xs font-bold text-amber-700 font-ios bg-amber-50/85 border border-amber-200/70 leading-none shrink-0 tabular-nums cursor-help"
             >
               <Flame className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
-              <span className="font-mono font-black">{streakDays}</span>
-              <span className="hidden sm:inline">أيام</span>
+              <span className="font-mono font-black leading-none">{streakDays}</span>
+              <span className="hidden sm:inline leading-none">أيام</span>
             </div>
 
             <div className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-full clay-inset text-xs font-bold text-slate-700 font-ios">
@@ -276,6 +287,23 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
+            {onOpenNotifications && (
+              <button
+                type="button"
+                onClick={onOpenNotifications}
+                title="مركز الإشعارات"
+                aria-label="مركز الإشعارات"
+                className="relative p-2 rounded-full clay-btn text-slate-600 hover:text-indigo-600 flex items-center justify-center cursor-pointer"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadNotificationCount > 0 && (
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-600 text-white text-[9px] font-mono font-black flex items-center justify-center shadow-xs">
+                    {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenHelp}
@@ -290,7 +318,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       </header>
 
       {/* Compact Floating Bottom Navigation Bar */}
-      {activeView !== 'admin' && (
+      {activeView !== 'admin' && !hideBottomDock && (
         <div
           data-testid="floating-bottom-nav-wrap"
           className={`fixed bottom-[calc(env(safe-area-inset-bottom,0px)+10px)] sm:bottom-3 left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-20px)] sm:w-[calc(100vw-40px)] max-w-2xl transition-[transform,opacity] duration-200 ease-out ${
@@ -332,7 +360,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </span>
                   {item.badge && (
                     <span
-                      aria-label={`${urgentNewsCount} أخبار عاجلة`}
+                      data-testid="nav-news-unread-dot"
+                      aria-label={`${unreadNewsCount} أخبار غير مقروءة`}
                       className="absolute top-1 right-1 sm:static w-2 h-2 rounded-full bg-rose-600 shrink-0"
                     />
                   )}

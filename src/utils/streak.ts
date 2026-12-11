@@ -3,75 +3,82 @@ export interface StreakState {
   lastCompletedDate: string | null;
 }
 
-const STREAK_STORAGE_KEY = 'crovo_user_streak_v1';
+const STREAK_STORAGE_PREFIX = 'crovo_user_streak_v1';
+
+export function getStreakStorageKey(uid?: string | null): string {
+  const normalizedUid = typeof uid === 'string' && uid.trim() ? uid.trim() : 'guest';
+  return `${STREAK_STORAGE_PREFIX}_${normalizedUid}`;
+}
+
+export function getLocalCalendarDate(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
 
 function getTodayIsoDate(): string {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return getLocalCalendarDate(new Date());
 }
 
 function getYesterdayIsoDate(): string {
   const d = new Date();
   d.setDate(d.getDate() - 1);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return getLocalCalendarDate(d);
 }
 
-export function getStreakState(): StreakState {
+export function getStreakState(uid?: string | null): StreakState {
   if (typeof window === 'undefined') {
-    return { currentStreak: 1, lastCompletedDate: null };
+    return { currentStreak: 0, lastCompletedDate: null };
   }
+  const key = getStreakStorageKey(uid);
   try {
-    const raw = window.localStorage.getItem(STREAK_STORAGE_KEY);
+    const raw = window.localStorage.getItem(key);
     if (!raw) {
-      return { currentStreak: 1, lastCompletedDate: null };
+      return { currentStreak: 0, lastCompletedDate: null };
     }
     const parsed = JSON.parse(raw) as StreakState;
     if (parsed && typeof parsed.currentStreak === 'number') {
       const today = getTodayIsoDate();
       const yesterday = getYesterdayIsoDate();
-      const last = parsed.lastCompletedDate;
+      const last = typeof parsed.lastCompletedDate === 'string' && parsed.lastCompletedDate ? parsed.lastCompletedDate : null;
 
-      // If last completed was older than yesterday and not today, streak resets to 1 (if active today) or keeps if today
-      if (last && last !== today && last !== yesterday) {
-        // Streak broken if missed yesterday and today isn't completed yet
-        if (last < yesterday) {
-          return { currentStreak: 1, lastCompletedDate: last };
-        }
+      if (!last) {
+        return { currentStreak: 0, lastCompletedDate: null };
       }
+
+      // If last completed activity was neither today nor yesterday, streak has broken -> reset to 0
+      if (last !== today && last !== yesterday) {
+        return { currentStreak: 0, lastCompletedDate: last };
+      }
+
       return {
-        currentStreak: Math.max(1, parsed.currentStreak),
-        lastCompletedDate: parsed.lastCompletedDate,
+        currentStreak: Math.max(0, Math.floor(parsed.currentStreak)),
+        lastCompletedDate: last,
       };
     }
   } catch {
-    // fallback
+    // fallback to clean 0 state
   }
-  return { currentStreak: 1, lastCompletedDate: null };
+  return { currentStreak: 0, lastCompletedDate: null };
 }
 
-export function recordDailyActivity(): StreakState {
+export function recordDailyActivity(uid?: string | null): StreakState {
   if (typeof window === 'undefined') {
-    return { currentStreak: 1, lastCompletedDate: null };
+    return { currentStreak: 0, lastCompletedDate: null };
   }
+  const key = getStreakStorageKey(uid);
   const today = getTodayIsoDate();
   const yesterday = getYesterdayIsoDate();
-  const current = getStreakState();
+  const current = getStreakState(uid);
 
-  if (current.lastCompletedDate === today) {
+  if (current.lastCompletedDate === today && current.currentStreak > 0) {
     return current;
   }
 
   let nextStreak = 1;
-  if (current.lastCompletedDate === yesterday) {
+  if (current.lastCompletedDate === yesterday && current.currentStreak > 0) {
     nextStreak = current.currentStreak + 1;
-  } else if (current.lastCompletedDate === today) {
-    nextStreak = current.currentStreak;
   } else {
     nextStreak = 1;
   }
@@ -82,8 +89,10 @@ export function recordDailyActivity(): StreakState {
   };
 
   try {
-    window.localStorage.setItem(STREAK_STORAGE_KEY, JSON.stringify(nextState));
-    window.dispatchEvent(new CustomEvent('crovo:streak-updated', { detail: nextState }));
+    window.localStorage.setItem(key, JSON.stringify(nextState));
+    window.dispatchEvent(
+      new CustomEvent('crovo:streak-updated', { detail: { ...nextState, uid: uid || null } })
+    );
   } catch {
     // ignore storage errors
   }

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Code2, FileText, GraduationCap, Lock, Search, Wrench, X } from 'lucide-react';
 import {
   STUDENT_TOOLS,
@@ -6,34 +6,16 @@ import {
   getToolMeta,
   isValidToolId,
 } from '../../utils/studentToolsCatalog';
+import {
+  attemptStaleAssetRecoveryReload,
+  createFreshLazyComponent,
+  getResolvedModule,
+  isLowBandwidthOrConstrainedDevice,
+  loadModuleWithRetry,
+} from '../../utils/chunkRecovery';
 import type { StudentToolMeta, ToolCategory, ToolId } from './toolTypes';
 import { ToolIcon } from './toolIcons';
 import { ToolShell } from './ToolShell';
-
-function lazyWithRetry<T extends React.ComponentType<any>>(
-  importer: () => Promise<{ default: T }>,
-  devModulePath?: string
-): React.LazyExoticComponent<T> {
-  return lazy(async () => {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        if (attempt > 0 && import.meta.env.DEV && devModulePath) {
-          const bustUrl = `${devModulePath}?retry=${Date.now()}_${attempt}`;
-          const mod = (await import(/* @vite-ignore */ bustUrl)) as Record<string, unknown>;
-          const exported = (mod.default ||
-            Object.values(mod).find((v) => typeof v === 'function')) as T | undefined;
-          if (exported) return { default: exported };
-        }
-        return await importer();
-      } catch (err) {
-        lastError = err;
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-      }
-    }
-    throw lastError;
-  });
-}
 
 class ToolErrorBoundary extends React.Component<
   { children: React.ReactNode; onBack: () => void; onRetry: () => void },
@@ -53,7 +35,7 @@ class ToolErrorBoundary extends React.Component<
       return (
         <div className="clay-card p-6 sm:p-8 text-center space-y-4">
           <p className="text-sm font-bold font-ios text-slate-800">
-            حدث تعذر مؤقت أثناء تحميل الأداة. اضغط إعادة المحاولة أو أعد تحميل الصفحة.
+            تعذر تحميل الأداة حاليًا بعد محاولات إعادة التحميل. اضغط إعادة المحاولة أو حدّث الصفحة.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2">
             <button
@@ -65,6 +47,13 @@ class ToolErrorBoundary extends React.Component<
               className="min-h-[42px] px-5 rounded-full clay-apple-blue text-xs sm:text-sm font-black font-ios text-white cursor-pointer"
             >
               إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              onClick={() => void attemptStaleAssetRecoveryReload('tool-manual-reload')}
+              className="min-h-[42px] px-5 rounded-full clay-btn text-xs sm:text-sm font-bold font-ios text-indigo-700 cursor-pointer"
+            >
+              تحديث الصفحة
             </button>
             <button
               type="button"
@@ -133,31 +122,6 @@ const TOOL_DEV_MODULES: Record<ToolId, string> = {
   color: '/src/components/tools/ColorTool.tsx',
 };
 
-const LAZY_TOOLS: Record<ToolId, React.LazyExoticComponent<React.ComponentType<any>>> = {
-  'pdf-editor': lazyWithRetry(TOOL_LOADERS['pdf-editor'], TOOL_DEV_MODULES['pdf-editor']),
-  'pdf-merge': lazyWithRetry(TOOL_LOADERS['pdf-merge'], TOOL_DEV_MODULES['pdf-merge']),
-  'pdf-split': lazyWithRetry(TOOL_LOADERS['pdf-split'], TOOL_DEV_MODULES['pdf-split']),
-  'pdf-compress': lazyWithRetry(TOOL_LOADERS['pdf-compress'], TOOL_DEV_MODULES['pdf-compress']),
-  'image-compress': lazyWithRetry(TOOL_LOADERS['image-compress'], TOOL_DEV_MODULES['image-compress']),
-  'image-to-pdf': lazyWithRetry(TOOL_LOADERS['image-to-pdf'], TOOL_DEV_MODULES['image-to-pdf']),
-  calculator: lazyWithRetry(TOOL_LOADERS.calculator, TOOL_DEV_MODULES.calculator),
-  'unit-converter': lazyWithRetry(TOOL_LOADERS['unit-converter'], TOOL_DEV_MODULES['unit-converter']),
-  gpa: lazyWithRetry(TOOL_LOADERS.gpa, TOOL_DEV_MODULES.gpa),
-  'word-counter': lazyWithRetry(TOOL_LOADERS['word-counter'], TOOL_DEV_MODULES['word-counter']),
-  pomodoro: lazyWithRetry(TOOL_LOADERS.pomodoro, TOOL_DEV_MODULES.pomodoro),
-  markdown: lazyWithRetry(TOOL_LOADERS.markdown, TOOL_DEV_MODULES.markdown),
-  text: lazyWithRetry(TOOL_LOADERS.text, TOOL_DEV_MODULES.text),
-  json: lazyWithRetry(TOOL_LOADERS.json, TOOL_DEV_MODULES.json),
-  regex: lazyWithRetry(TOOL_LOADERS.regex, TOOL_DEV_MODULES.regex),
-  encode: lazyWithRetry(TOOL_LOADERS.encode, TOOL_DEV_MODULES.encode),
-  hash: lazyWithRetry(TOOL_LOADERS.hash, TOOL_DEV_MODULES.hash),
-  jwt: lazyWithRetry(TOOL_LOADERS.jwt, TOOL_DEV_MODULES.jwt),
-  diff: lazyWithRetry(TOOL_LOADERS.diff, TOOL_DEV_MODULES.diff),
-  base: lazyWithRetry(TOOL_LOADERS.base, TOOL_DEV_MODULES.base),
-  time: lazyWithRetry(TOOL_LOADERS.time, TOOL_DEV_MODULES.time),
-  color: lazyWithRetry(TOOL_LOADERS.color, TOOL_DEV_MODULES.color),
-};
-
 const ORDERED_SECTION_META: Array<{
   id: ToolCategory;
   title: string;
@@ -221,53 +185,90 @@ const ToolLoadingFallback: React.FC<{ isHeavy?: boolean }> = ({ isHeavy }) => (
 interface StudentToolsPageProps {
   onBackToLibrary: () => void;
   resetNonce?: number;
+  onActiveToolChange?: (isOpen: boolean) => void;
 }
 
 export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
   onBackToLibrary,
   resetNonce = 0,
+  onActiveToolChange,
 }) => {
   const [activeToolId, setActiveToolId] = useState<ToolId | null>(parseToolFromLocation);
   const [selectedCategory, setSelectedCategory] = useState<'all' | ToolCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [toolRetryKey, setToolRetryKey] = useState(0);
   const lastResetNonceRef = useRef<number>(resetNonce);
-  const prefetchedToolsRef = useRef<Set<ToolId>>(new Set());
+
+  useEffect(() => {
+    onActiveToolChange?.(Boolean(activeToolId));
+  }, [activeToolId, onActiveToolChange]);
+
+  useEffect(() => {
+    return () => {
+      onActiveToolChange?.(false);
+    };
+  }, [onActiveToolChange]);
 
   useEffect(() => {
     if (resetNonce !== lastResetNonceRef.current) {
       lastResetNonceRef.current = resetNonce;
       setActiveToolId(null);
+      setToolRetryKey(0);
     }
   }, [resetNonce]);
 
   useEffect(() => {
     const syncFromUrl = () => {
       setActiveToolId(parseToolFromLocation());
+      setToolRetryKey(0);
     };
     window.addEventListener('popstate', syncFromUrl);
     return () => window.removeEventListener('popstate', syncFromUrl);
   }, []);
 
+  // Only preload two lightweight, high-frequency study tools sequentially on fast idle devices.
+  // Never auto-preload heavy PDF/image tools or flood bandwidth with all 22 chunks.
   useEffect(() => {
-    const popularTools: ToolId[] = ['pdf-editor', 'calculator', 'word-counter', 'pomodoro', 'markdown'];
-    const doPreload = () => {
-      for (const id of popularTools) {
-        if (!prefetchedToolsRef.current.has(id)) {
-          prefetchedToolsRef.current.add(id);
-          void TOOL_LOADERS[id]().catch(() => {
-            prefetchedToolsRef.current.delete(id);
+    if (activeToolId || isLowBandwidthOrConstrainedDevice()) return;
+    let cancelled = false;
+    const lightweightPopularTools: ToolId[] = ['calculator', 'word-counter'];
+    const doSequentialPreload = async () => {
+      for (const id of lightweightPopularTools) {
+        if (cancelled) return;
+        try {
+          await loadModuleWithRetry(`tool:${id}`, TOOL_LOADERS[id], {
+            devModulePath: TOOL_DEV_MODULES[id],
+            phase: 'preload',
+            maxAttempts: 2,
           });
+        } catch {
+          // Ignore silent idle prefetch failure; user click handles full retries
         }
+        if (cancelled) return;
+        await new Promise((r) => window.setTimeout(r, 150));
       }
     };
-    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-      (window as any).requestIdleCallback(doPreload, { timeout: 1200 });
-    } else {
-      const timer = setTimeout(doPreload, 800);
-      return () => clearTimeout(timer);
+
+    if (typeof window === 'undefined') return;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(() => void doSequentialPreload(), {
+        timeout: 1800,
+      });
+      return () => {
+        cancelled = true;
+        win.cancelIdleCallback?.(idleId);
+      };
     }
-  }, []);
+    const timer = window.setTimeout(() => void doSequentialPreload(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeToolId]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -280,17 +281,17 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
   }, [activeToolId]);
 
   const preloadToolModule = useCallback((id: ToolId) => {
-    if (prefetchedToolsRef.current.has(id)) return;
-    prefetchedToolsRef.current.add(id);
-    void TOOL_LOADERS[id]().catch(() => {
-      prefetchedToolsRef.current.delete(id);
-    });
+    void loadModuleWithRetry(`tool:${id}`, TOOL_LOADERS[id], {
+      devModulePath: TOOL_DEV_MODULES[id],
+      phase: 'preload',
+      maxAttempts: 2,
+    }).catch(() => {});
   }, []);
 
   const openTool = useCallback(
     (id: ToolId) => {
       if (activeToolId === id) return;
-      preloadToolModule(id);
+      setToolRetryKey(0);
       setActiveToolId(id);
 
       if (typeof window !== 'undefined') {
@@ -301,11 +302,12 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
         window.scrollTo({ top: 0, behavior: 'auto' });
       }
     },
-    [activeToolId, preloadToolModule]
+    [activeToolId]
   );
 
   const goBackToHub = useCallback(() => {
     setActiveToolId(null);
+    setToolRetryKey(0);
     if (typeof window !== 'undefined') {
       if (window.location.pathname !== '/tools') {
         window.history.pushState(null, '', '/tools');
@@ -355,6 +357,16 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
       .filter((sec) => sec.tools.length > 0);
   }, [filteredTools, selectedCategory]);
 
+  const lazyActiveTool = useMemo(() => {
+    if (!activeToolId) return null;
+    return createFreshLazyComponent(`tool:${activeToolId}`, TOOL_LOADERS[activeToolId], {
+      devModulePath: TOOL_DEV_MODULES[activeToolId],
+      maxAttempts: 3,
+      baseDelayMs: 180,
+      allowStaleReload: toolRetryKey > 0,
+    });
+  }, [activeToolId, toolRetryKey]);
+
   const renderToolCard = (tool: StudentToolMeta) => {
     const iconTone =
       tool.category === 'pdf'
@@ -400,12 +412,14 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
   };
 
   if (activeToolId) {
-    const ActiveToolComponent = LAZY_TOOLS[activeToolId];
+    const resolvedMod = getResolvedModule<{ default: React.ComponentType<any> }>(`tool:${activeToolId}`);
+    const ActiveToolComponent = resolvedMod?.default || lazyActiveTool;
     const isHeavy = HEAVY_MEMORY_TOOLS.has(activeToolId);
     return (
       <ToolShell
         meta={getToolMeta(activeToolId)}
         onBack={goBackToHub}
+        onSelectTool={openTool}
         compactWidth={activeToolId === 'calculator'}
       >
         <ToolErrorBoundary
@@ -413,9 +427,13 @@ export const StudentToolsPage: React.FC<StudentToolsPageProps> = ({
           onBack={goBackToHub}
           onRetry={() => setToolRetryKey((k) => k + 1)}
         >
-          <Suspense fallback={<ToolLoadingFallback isHeavy={isHeavy} />}>
-            <ActiveToolComponent />
-          </Suspense>
+          {resolvedMod?.default ? (
+            <resolvedMod.default />
+          ) : ActiveToolComponent ? (
+            <Suspense fallback={<ToolLoadingFallback isHeavy={isHeavy} />}>
+              <ActiveToolComponent />
+            </Suspense>
+          ) : null}
         </ToolErrorBoundary>
       </ToolShell>
     );

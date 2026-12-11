@@ -532,7 +532,11 @@ export interface ValidatedNewsInput {
   displaySeconds: number;
   startsAt: string | null;
   endsAt: string | null;
+  publishedAt: string | null;
   isActive: boolean;
+  isDraft: boolean;
+  showInTicker: boolean;
+  sortOrder: number;
 }
 
 const VALID_NEWS_COLORS: Set<NewsColor> = new Set([
@@ -595,11 +599,16 @@ export function validateNewsPayload(raw: Record<string, unknown>): ValidatedNews
 
   const startsAt = parseOptionalIso(raw.startsAt, 'البداية');
   const endsAt = parseOptionalIso(raw.endsAt, 'النهاية');
+  const publishedAt = parseOptionalIso(raw.publishedAt, 'النشر');
   if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) {
     throw new Error('تاريخ انتهاء الخبر لازم يكون بعد تاريخ البداية.');
   }
 
-  const isActive = raw.isActive === undefined ? true : Boolean(raw.isActive);
+  const isDraft = Boolean(raw.isDraft);
+  const isActive = isDraft ? false : raw.isActive === undefined ? true : Boolean(raw.isActive);
+  const showInTicker = raw.showInTicker === undefined ? true : Boolean(raw.showInTicker);
+  const rawOrder = Number(raw.sortOrder ?? 10);
+  const sortOrder = Number.isFinite(rawOrder) ? Math.max(0, Math.min(9999, Math.round(rawOrder))) : 10;
 
   return {
     title,
@@ -610,15 +619,30 @@ export function validateNewsPayload(raw: Record<string, unknown>): ValidatedNews
     displaySeconds,
     startsAt,
     endsAt,
+    publishedAt,
     isActive,
+    isDraft,
+    showInTicker,
+    sortOrder,
   };
 }
 
 export function isNewsItemCurrentlyValid(
-  item: { isActive: boolean; startsAt?: string | null; endsAt?: string | null },
+  item: {
+    isActive: boolean;
+    isDraft?: boolean;
+    startsAt?: string | null;
+    endsAt?: string | null;
+    publishedAt?: string | null;
+  },
   nowMs: number = Date.now()
 ): boolean {
+  if (item.isDraft) return false;
   if (!item.isActive) return false;
+  if (item.publishedAt) {
+    const pubMs = Date.parse(item.publishedAt);
+    if (Number.isFinite(pubMs) && nowMs < pubMs) return false;
+  }
   if (item.startsAt) {
     const startMs = Date.parse(item.startsAt);
     if (Number.isFinite(startMs) && nowMs < startMs) return false;
@@ -653,8 +677,8 @@ export function validateBookPayload(raw: Record<string, unknown>): ValidatedBook
   }
 
   const description = typeof raw.description === 'string' ? raw.description.trim() : '';
-  if (description.length < 2 || description.length > 1200) {
-    throw new Error('وصف الكتاب يجب أن يكون بين حرفين و 1200 حرف.');
+  if (description.length > 1200) {
+    throw new Error('وصف الكتاب يجب ألا يتجاوز 1200 حرف.');
   }
 
   const gradeRaw = typeof raw.grade === 'string' ? raw.grade.trim() : 'all';
@@ -688,14 +712,14 @@ export function validateBookPayload(raw: Record<string, unknown>): ValidatedBook
   if (!pdfUrlRaw) {
     throw new Error('يرجى إدخال رابط ملف PDF أو رفع ملف PDF.');
   }
-  const isPdfDataUrl = /^data:application\/pdf;base64,[A-Za-z0-9+/=]+$/.test(pdfUrlRaw);
+  const isPdfDataUrl = /^data:application\/pdf;base64,[A-Za-z0-9+/=\r\n]+$/.test(pdfUrlRaw);
   const isHttpOrLocalUrl =
     pdfUrlRaw.startsWith('https://') || pdfUrlRaw.startsWith('http://') || pdfUrlRaw.startsWith('/');
   if (!isPdfDataUrl && !isHttpOrLocalUrl) {
     throw new Error('صيغة رابط أو ملف PDF غير صالحة.');
   }
-  if (isPdfDataUrl && pdfUrlRaw.length > 760_000) {
-    throw new Error('حجم ملف PDF المرفوع مباشرة يتجاوز الحد المسموح (550 كيلوبايت). استخدم رابطاً خارجياً للكتب الكبيرة.');
+  if (isPdfDataUrl && pdfUrlRaw.length > 58 * 1024 * 1024) {
+    throw new Error('حجم ملف PDF يتجاوز الحد الأقصى المسموح (40 ميجابايت).');
   }
   if (isHttpOrLocalUrl && pdfUrlRaw.length > 1000) {
     throw new Error('رابط ملف PDF طويل جداً.');

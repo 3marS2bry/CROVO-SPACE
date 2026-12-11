@@ -59,13 +59,16 @@ function readErrorProps(
 
 export function isQuotaExceededError(errOrStatus: unknown, optionalMessage?: string): boolean {
   const { status, code, message } = readErrorProps(errOrStatus, optionalMessage);
+  if (code === 'rate_limited' || code === 'rate-limited') {
+    return false;
+  }
   if (code === 'quota_exceeded' || code === 'resource_exhausted' || code === 'resource-exhausted') {
     return true;
   }
   if (/quota|resource_exhausted|resource-exhausted|الحصة اليومية|تجاوز الحصة/i.test(message)) {
     return true;
   }
-  if (status === 429 && !/محاولات|rate|انتظر/i.test(message)) {
+  if (status === 429 && !/محاولات|rate|انتظر|متتالية|قيد المعالجة|التو/i.test(message)) {
     return true;
   }
   return false;
@@ -96,12 +99,15 @@ export function classifyApiError(errOrStatus: unknown, optionalMessage?: string)
   const technicalDetail = message || name || (status ? `HTTP ${status}` : 'Unknown error');
 
   if (isQuotaExceededError(errOrStatus, optionalMessage)) {
+    const preserveTutorMsg = /الذكاء الاصطناعي|المدرس الذكي|إدريس/i.test(message);
     return makeClassified(
       'quota_exceeded',
       status || 429,
       false,
       true,
-      'خدمة الحفظ مزدحمة مؤقتاً الآن. يمكنك المحاولة مرة أخرى بعد قليل أو إكمال الطلب مباشرة عند الاشتراك.',
+      preserveTutorMsg
+        ? message
+        : 'خدمة الحفظ مزدحمة مؤقتاً الآن. يمكنك المحاولة مرة أخرى بعد قليل أو إكمال الطلب مباشرة عند الاشتراك.',
       technicalDetail
     );
   }
@@ -120,15 +126,19 @@ export function classifyApiError(errOrStatus: unknown, optionalMessage?: string)
   if (
     name === 'AbortError' ||
     code === 'timeout' ||
+    code === 'tutor_timeout' ||
     status === 408 ||
-    /timed?\s*out|timeout|مهلة الاتصال|انتهى وقت/i.test(message)
+    status === 504 ||
+    /timed?\s*out|timeout|مهلة الاتصال|مهلة انتظار|انتهى وقت|انتهت مهلة/i.test(message)
   ) {
     return makeClassified(
       'timeout_error',
       status || 408,
       true,
       false,
-      'استغرق الاتصال بالخادم وقتاً أطول من المعتاد. تحقّق من الاتصال وحاول مرة أخرى.',
+      message && /إدريس|الذكاء الاصطناعي|المحاولة/.test(message)
+        ? message
+        : 'استغرق الاتصال بالخادم وقتاً أطول من المعتاد. تحقّق من الاتصال وحاول مرة أخرى.',
       technicalDetail
     );
   }

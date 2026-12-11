@@ -2,6 +2,7 @@ import React, { useDeferredValue, useEffect, useState } from 'react';
 import { GitCompare } from 'lucide-react';
 import type { DiffLineItem } from '../../utils/studentToolsLogic';
 import { runLineDiffSmart } from '../../utils/toolsWorkerClient';
+import { ToolAlert } from './ToolShell';
 
 const MAX_RENDERED_DIFF_LINES = 500;
 
@@ -40,9 +41,9 @@ export const DiffTool: React.FC = () => {
       : diff?.lines || [];
 
   return (
-    <div className="clay-card p-4 sm:p-6 space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="space-y-1.5">
+    <div className="clay-card p-3.5 sm:p-6 space-y-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="space-y-1.5 min-w-0">
           <label className="text-xs font-bold font-ios text-slate-600 block">النص الأصلي</label>
           <textarea
             value={originalText}
@@ -53,12 +54,12 @@ export const DiffTool: React.FC = () => {
             placeholder="الصق النص أو الكود القديم..."
             dir="ltr"
             spellCheck={false}
-            rows={6}
+            rows={7}
             className="w-full p-3.5 rounded-2xl clay-inset font-mono text-xs sm:text-sm text-slate-900 outline-none focus:ring-2 focus:ring-indigo-400 resize-y"
           />
         </div>
 
-        <div className="space-y-1.5">
+        <div className="space-y-1.5 min-w-0">
           <label className="text-xs font-bold font-ios text-slate-600 block">النص الجديد</label>
           <textarea
             value={updatedText}
@@ -69,17 +70,17 @@ export const DiffTool: React.FC = () => {
             placeholder="الصق النص أو الكود المعدّل..."
             dir="ltr"
             spellCheck={false}
-            rows={6}
+            rows={7}
             className="w-full p-3.5 rounded-2xl clay-inset font-mono text-xs sm:text-sm text-slate-900 outline-none focus:ring-2 focus:ring-indigo-400 resize-y"
           />
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           onClick={() => setHasCompared(true)}
-          className="min-h-[44px] flex-1 clay-apple-blue rounded-2xl px-5 text-xs sm:text-sm font-black font-ios text-white inline-flex items-center justify-center gap-2 cursor-pointer"
+          className="min-h-[44px] flex-1 min-w-[160px] clay-apple-blue rounded-2xl px-4 text-xs sm:text-sm font-black font-ios text-white inline-flex items-center justify-center gap-2 cursor-pointer"
         >
           <GitCompare className="w-4 h-4" />
           <span>مقارنة النصوص</span>
@@ -102,9 +103,7 @@ export const DiffTool: React.FC = () => {
       {diff && (
         <div className="space-y-2.5">
           {diff.error ? (
-            <div className="bg-rose-50 text-rose-700 px-3.5 py-2.5 rounded-xl text-xs font-bold font-ios">
-              {diff.error}
-            </div>
+            <ToolAlert tone="error">{diff.error}</ToolAlert>
           ) : (
             <>
               <div className="flex flex-wrap items-center gap-2 text-xs font-bold font-ios">
@@ -148,7 +147,7 @@ export const DiffTool: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowAllLines(true)}
-                  className="w-full min-h-[38px] clay-btn rounded-xl text-xs font-black font-ios text-indigo-700 cursor-pointer"
+                  className="w-full min-h-[44px] clay-btn rounded-xl text-xs font-black font-ios text-indigo-700 cursor-pointer"
                 >
                   عرض جميع الأسطر ({diff.lines.length} سطر)
                 </button>

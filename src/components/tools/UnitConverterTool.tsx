@@ -67,9 +67,9 @@ export const UnitConverterTool: React.FC = () => {
   };
 
   return (
-    <div className="clay-card p-4 sm:p-6 space-y-5">
+    <div className="clay-card p-3 sm:p-6 space-y-5">
       {/* Category Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         {(Object.keys(UNIT_CATEGORIES) as UnitCategoryId[]).map((catId) => {
           const active = category === catId;
           return (
@@ -77,7 +77,7 @@ export const UnitConverterTool: React.FC = () => {
               key={catId}
               type="button"
               onClick={() => handleSelectCategory(catId)}
-              className={`min-h-[44px] px-3 py-2.5 rounded-2xl text-xs sm:text-sm font-bold font-ios flex items-center justify-center gap-2 transition-all cursor-pointer ${
+              className={`min-h-[44px] px-2.5 sm:px-3 py-2 rounded-2xl text-xs sm:text-sm font-bold font-ios flex items-center justify-center gap-1.5 sm:gap-2 transition-all cursor-pointer ${
                 active
                   ? 'clay-pill-active text-indigo-700'
                   : 'clay-btn text-slate-700 hover:text-indigo-600'
@@ -90,8 +90,9 @@ export const UnitConverterTool: React.FC = () => {
         })}
       </div>
 
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_1fr] gap-5 items-start">
       {/* Converter I/O */}
-      <div className="space-y-3">
+      <div className="space-y-3 min-w-0">
         <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr] gap-2.5">
           <input
             type="number"
@@ -156,18 +157,18 @@ export const UnitConverterTool: React.FC = () => {
 
       {/* Quick Conversions Grid */}
       {quickList.length > 0 && (
-        <div className="pt-2 border-t border-slate-200/70">
+        <div className="pt-2 lg:pt-0 border-t lg:border-t-0 lg:border-r lg:pr-5 border-slate-200/70 min-w-0">
           <p className="text-xs font-bold font-ios text-slate-500 mb-2.5">
             التحويل السريع لجميع وحدات {UNIT_CATEGORIES[category].name}:
           </p>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             {quickList.map((item) => (
               <div
                 key={item.key}
-                className="clay-inset px-3 py-2.5 rounded-2xl text-right flex flex-col gap-0.5"
+                className="clay-inset px-3 py-2.5 rounded-2xl text-right flex flex-col gap-0.5 min-w-0"
               >
-                <span className="text-[11px] font-bold text-slate-500 font-ios">{item.name}</span>
-                <span className="text-sm font-black font-mono text-slate-900 tabular-nums" dir="ltr">
+                <span className="text-[11px] font-bold text-slate-500 font-ios truncate">{item.name}</span>
+                <span className="text-sm font-black font-mono text-slate-900 tabular-nums truncate" dir="ltr">
                   {item.val}
                 </span>
               </div>
@@ -175,6 +176,7 @@ export const UnitConverterTool: React.FC = () => {
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 };

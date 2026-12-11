@@ -174,9 +174,9 @@ export const PomodoroTool: React.FC<{ isActive?: boolean }> = ({ isActive = true
   const progressPct = Math.min(100, Math.max(0, ((totalSec - secondsLeft) / totalSec) * 100));
 
   return (
-    <div className="clay-card p-5 sm:p-6 space-y-5 text-center">
+    <div className="clay-card p-3 sm:p-6 space-y-5 text-center max-w-xl mx-auto">
       {/* Mode Tabs */}
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
         {(
           [
             ['25', 'مذاكرة 25 د', 25],
@@ -188,7 +188,7 @@ export const PomodoroTool: React.FC<{ isActive?: boolean }> = ({ isActive = true
             key={m}
             type="button"
             onClick={() => selectPreset(m, val)}
-            className={`min-h-[44px] rounded-2xl px-3 py-2 text-xs sm:text-sm font-black font-ios cursor-pointer ${
+            className={`min-h-[44px] rounded-2xl px-1.5 sm:px-3 py-2 text-[11px] sm:text-sm font-black font-ios cursor-pointer ${
               mode === m ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-700'
             }`}
           >
@@ -198,11 +198,11 @@ export const PomodoroTool: React.FC<{ isActive?: boolean }> = ({ isActive = true
       </div>
 
       {/* Timer Display */}
-      <div className="clay-inset rounded-3xl py-7 px-4 space-y-4">
+      <div className="clay-inset rounded-3xl py-6 sm:py-7 px-3 sm:px-4 space-y-4">
         <div
           data-testid="pomodoro-clock"
           dir="ltr"
-          className="text-5xl sm:text-6xl font-black font-mono tracking-tight text-slate-900 tabular-nums"
+          className="text-4xl sm:text-6xl font-black font-mono tracking-tight text-slate-900 tabular-nums"
         >
           {mm}:{ss}
         </div>

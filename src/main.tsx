@@ -2,8 +2,11 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import { initVersionSynchronization } from './utils/versionCheck';
+import { initVitePreloadRecovery } from './utils/chunkRecovery';
 
 if (typeof window !== 'undefined') {
+  initVitePreloadRecovery();
+
   try {
     const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
     if (!desc || (desc.configurable && !desc.set)) {

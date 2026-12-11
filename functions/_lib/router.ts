@@ -102,6 +102,31 @@ import {
 } from '../../src/config/contact.ts';
 import type { AuthUser, Env } from './types.ts';
 import {
+  type D1BookRecord,
+  type D1NewsRecord,
+  type D1PollRecord,
+  deleteBookD1,
+  deleteNewsD1,
+  getBookByIdD1,
+  getNewsByIdD1,
+  getSiteConfigRawD1,
+  getUserPollVoteD1,
+  hasAnyTableRowsD1,
+  listBooksD1,
+  listNewsD1,
+  listPollsD1,
+  upsertBookD1,
+  upsertNewsD1,
+} from './d1Repo.ts';
+import {
+  buildMediaPublicUrl,
+  deleteR2KeysSafe,
+  getR2ObjectWithMetrics,
+  isValidR2Key,
+  trackR2ClassA,
+  uploadBase64DataUrlToR2,
+} from './r2Media.ts';
+import {
   NOTIFICATION_TEMPLATES,
   pickNextTemplateForSubscriber,
   resolveVapidKeys,
@@ -132,11 +157,18 @@ interface RequestCtx {
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const ALLOWED_ANALYTICS_EVENTS = new Set([
   'page_view',
+  'session_start',
+  'session_heartbeat',
   'library_open',
   'tool_view',
+  'student_tool_use',
   'level_view',
+  'question_open',
   'library_search',
   'question_copy',
+  'idris_chat',
+  'book_view',
+  'book_download',
   'user_login',
   'order_create',
   'tool_run',
@@ -208,17 +240,41 @@ const AUTH_USER_CACHE_TTL_MS = 60_000;
 const AUTH_USER_DEGRADED_TTL_MS = 15_000;
 const QUOTA_COOLDOWN_MS = 30_000;
 
+interface BufferedActivityItem {
+  id: string;
+  eventType: string;
+  userId: string | null;
+  visitorId: string;
+  path: string | null;
+  grade: string | null;
+  section: string | null;
+  chapterNum: number | null;
+  query: string | null;
+  durationMs: number | null;
+  createdAt: string;
+}
+
 interface DailyAnalyticsBucket {
   day: string;
   visits: number;
+  sessions: number;
+  durationMsSum: number;
+  durationSamples: number;
   libraryOpens: number;
+  questionOpens: number;
   searches: number;
   zeroResultSearches: number;
+  idrisChats: number;
+  booksViewed: number;
+  bookDownloads: number;
+  studentToolUses: Record<string, number>;
+  sectionCounts: Record<string, number>;
   visitorIds: string[];
   flushedVisitorCount: number;
   activeUserIds: string[];
   topLevels: Record<string, { grade: string; section: string; chapterNum: number; views: number }>;
   topSearchTerms: Record<string, { query: string; count: number; zeroResults: number }>;
+  recentEvents?: BufferedActivityItem[];
   updatedAt: string;
 }
 
@@ -279,6 +335,7 @@ export function resetAnalyticsBuffersForTest(): void {
   analyticsKnownDaysByScope.clear();
   analyticsFlushLocks.clear();
   lastBackgroundFlushAttemptByScope.clear();
+  userActivityBufferCache.clear();
   adminServiceTokenCache.clear();
 }
 
@@ -307,11 +364,158 @@ function clearQuotaCooldown(cfg: FirestoreConfig): void {
   quotaCooldownUntilMap.delete(`${cfg.projectId}:${cfg.databaseId}`);
 }
 
+export type Phase1ReadEntity = 'site_config' | 'news' | 'books' | 'book_file' | 'polls' | 'poll_vote';
+export type Phase1ReadSource =
+  | 'd1'
+  | 'firestore_fallback_empty'
+  | 'firestore_fallback_error'
+  | 'firestore_no_db';
+
+export interface Phase1ReadDiagnostic {
+  entity: Phase1ReadEntity;
+  source: Phase1ReadSource;
+  itemCount: number;
+  recordedAt: string;
+  detail?: string;
+}
+
+const phase1ReadDiagnostics = new Map<Phase1ReadEntity, Phase1ReadDiagnostic>();
+const pollsReadSourceByScope = new Map<string, 'd1' | 'firestore'>();
+
+function recordPhase1Read(
+  entity: Phase1ReadEntity,
+  source: Phase1ReadSource,
+  itemCount: number,
+  detail?: string
+): void {
+  phase1ReadDiagnostics.set(entity, {
+    entity,
+    source,
+    itemCount,
+    recordedAt: new Date().toISOString(),
+    ...(detail ? { detail } : {}),
+  });
+}
+
+export function getPhase1ReadDiagnosticsForTest(): Partial<Record<Phase1ReadEntity, Phase1ReadDiagnostic>> {
+  const out: Partial<Record<Phase1ReadEntity, Phase1ReadDiagnostic>> = {};
+  for (const [k, v] of phase1ReadDiagnostics.entries()) {
+    out[k] = { ...v };
+  }
+  return out;
+}
+
+export function resetPhase1ReadDiagnosticsForTest(): void {
+  phase1ReadDiagnostics.clear();
+  pollsReadSourceByScope.clear();
+}
+
+function isValidNonEmptyRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(
+    val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      Object.keys(val as Record<string, unknown>).length > 0
+  );
+}
+
+function d1BookToFirestoreShape(b: D1BookRecord): {
+  id: string;
+  data: Record<string, unknown>;
+  createTime: string;
+  updateTime: string;
+} {
+  return {
+    id: b.id,
+    data: {
+      id: b.id,
+      title: b.title,
+      description: b.description,
+      grade: b.grade,
+      subject: b.subject,
+      category: b.category,
+      coverUrl: b.coverUrl,
+      pdfUrl: b.pdfUrl,
+      fileSize: b.fileSize,
+      downloadsCount: b.downloadsCount,
+      isPublished: b.isPublished,
+      sortOrder: b.sortOrder,
+      createdAt: b.createdAt,
+      updatedAt: b.updatedAt,
+    },
+    createTime: b.createdAt,
+    updateTime: b.updatedAt,
+  };
+}
+
+function d1NewsToFirestoreShape(n: D1NewsRecord): {
+  id: string;
+  data: Record<string, unknown>;
+  createTime: string;
+  updateTime: string;
+} {
+  return {
+    id: n.id,
+    data: {
+      id: n.id,
+      title: n.title,
+      content: n.content,
+      color: n.color,
+      size: n.size,
+      isUrgent: n.isUrgent,
+      displaySeconds: n.displaySeconds,
+      startsAt: n.startsAt,
+      endsAt: n.endsAt,
+      publishedAt: n.publishedAt || null,
+      isActive: n.isDraft ? false : n.isActive,
+      isDraft: Boolean(n.isDraft),
+      showInTicker: n.showInTicker !== false,
+      sortOrder: Math.max(0, Number(n.sortOrder ?? 10)),
+      createdAt: n.createdAt,
+      updatedAt: n.updatedAt,
+    },
+    createTime: n.createdAt,
+    updateTime: n.updatedAt,
+  };
+}
+
+function d1PollToFirestoreShape(p: D1PollRecord): {
+  id: string;
+  data: Record<string, unknown>;
+  createTime: string;
+  updateTime: string;
+} {
+  return {
+    id: p.id,
+    data: {
+      id: p.id,
+      question: p.question,
+      options: p.options.map((o) => ({
+        key: o.key,
+        label: o.label,
+        count: o.count,
+      })),
+      totalVotes: p.totalVotes,
+      isOpen: p.isOpen,
+      allowMessage: p.allowMessage,
+      startsAt: p.startsAt,
+      endsAt: p.endsAt,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+    },
+    createTime: p.createdAt,
+    updateTime: p.updatedAt,
+  };
+}
+
 function warmPublicReadCache(cfg: FirestoreConfig, cacheKey: string, value: unknown, ttlMs = PUBLIC_CACHE_TTL_MS): void {
   if (isMockedFetchActive() && !allowAdminCacheInMock) return;
   const scopedKey = `${cfg.projectId}:${cfg.databaseId}:${cacheKey}`;
   publicReadCache.set(scopedKey, { value, expiresAt: Date.now() + ttlMs });
   lastKnownPublicValues.set(scopedKey, value);
+  if (cacheKey === 'polls') {
+    pollsReadSourceByScope.set(dbScopeKey(cfg), 'firestore');
+  }
 }
 
 function isOwnerAdminUser(fbUser: VerifiedFirebaseUser | null): boolean {
@@ -448,10 +652,14 @@ export function clearPublicReadCache(prefix?: string): void {
     quotaCooldownUntilMap.clear();
     likesCollectionGroupUnsupportedUntil.clear();
     publicBookFileCache.clear();
+    pollsReadSourceByScope.clear();
     return;
   }
   if (prefix === 'books') {
     publicBookFileCache.clear();
+  }
+  if (prefix === 'polls') {
+    pollsReadSourceByScope.clear();
   }
   for (const key of Array.from(publicReadCache.keys())) {
     if (key.includes(prefix)) {
@@ -469,6 +677,14 @@ function sortCommentsByLikesThenNewest<T extends { likesCount: number; createdAt
 }
 
 function clearTargetedCachesForAdminMutation(path: string): void {
+  if (path.startsWith('/api/admin/books')) {
+    for (const key of Array.from(adminReadCache.keys())) {
+      if (!key.includes(':admin_books:')) {
+        adminReadCache.delete(key);
+      }
+    }
+    return;
+  }
   adminReadCache.clear();
   if (path.startsWith('/api/admin/library')) {
     clearPublicReadCache('library:');
@@ -486,12 +702,110 @@ function clearTargetedCachesForAdminMutation(path: string): void {
     clearPublicReadCache('polls');
   } else if (path.startsWith('/api/admin/news')) {
     clearPublicReadCache('news');
-  } else if (path.startsWith('/api/admin/books')) {
-    clearPublicReadCache('books');
   } else if (path.startsWith('/api/admin/comments')) {
     clearPublicReadCache('comments_approved');
   } else if (path === '/api/admin/migrate-legacy' || path === '/api/admin/import-live-migration') {
     clearPublicReadCache();
+  }
+}
+
+function sortSerializedBooks<
+  T extends { sortOrder: number; createdAt: string }
+>(list: T[]): T[] {
+  return [...list].sort((a, b) => a.sortOrder - b.sortOrder || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+function upsertBookInMemoryCaches(
+  cfg: FirestoreConfig,
+  scopeKey: string,
+  rawDoc: { id: string; data: Record<string, unknown>; createTime?: string; updateTime?: string }
+): ReturnType<typeof serializeBookDoc> {
+  const serialized = serializeBookDoc(rawDoc, false);
+  const canUseCache = !isMockedFetchActive() || allowAdminCacheInMock;
+  const rawPdf = typeof rawDoc.data.pdfUrl === 'string' ? rawDoc.data.pdfUrl.trim() : '';
+
+  if (canUseCache) {
+    const prevList = lastKnownAdminBooksMap.get(scopeKey) || [];
+    const nextList = sortSerializedBooks([
+      ...prevList.filter((b) => b.id !== serialized.id),
+      serialized,
+    ]);
+    lastKnownAdminBooksMap.set(scopeKey, nextList);
+
+    const payload = { books: nextList, dbStatus: 'ok' as DbStatusState, staleSnapshot: false };
+    const expiresAt = Date.now() + ADMIN_READ_CACHE_TTL_MS;
+    adminReadCache.set(`${scopeKey}:admin_books:auth`, { value: payload, expiresAt });
+    adminReadCache.set(`${scopeKey}:admin_books:pub`, { value: payload, expiresAt });
+
+    const pubCacheKey = `${cfg.projectId}:${cfg.databaseId}:books`;
+    const cachedPub = publicReadCache.get(pubCacheKey)?.value as
+      | Array<{ id: string; data: Record<string, unknown>; createTime?: string; updateTime?: string }>
+      | undefined;
+    const prevPubDocs = Array.isArray(cachedPub)
+      ? cachedPub
+      : Array.isArray(lastKnownPublicValues.get(pubCacheKey))
+      ? (lastKnownPublicValues.get(pubCacheKey) as Array<{
+          id: string;
+          data: Record<string, unknown>;
+          createTime?: string;
+          updateTime?: string;
+        }>)
+      : [];
+    const filteredPub = prevPubDocs.filter((d) => d.id !== rawDoc.id);
+    if (serialized.isPublished) {
+      filteredPub.push(rawDoc);
+    }
+    warmPublicReadCache(cfg, 'books', filteredPub, BOOKS_CACHE_TTL_MS);
+
+    if (rawPdf) {
+      publicBookFileCache.set(`${scopeKey}:book_file:${rawDoc.id}`, {
+        id: rawDoc.id,
+        rawPdf,
+        isPublished: serialized.isPublished,
+        expiresAt: Date.now() + BOOKS_CACHE_TTL_MS,
+      });
+    }
+  } else {
+    clearPublicReadCache('books');
+  }
+
+  return serialized;
+}
+
+function removeBookFromMemoryCaches(cfg: FirestoreConfig, scopeKey: string, id: string): void {
+  const canUseCache = !isMockedFetchActive() || allowAdminCacheInMock;
+  if (canUseCache) {
+    const prevList = lastKnownAdminBooksMap.get(scopeKey) || [];
+    const nextList = prevList.filter((b) => b.id !== id);
+    lastKnownAdminBooksMap.set(scopeKey, nextList);
+    const payload = { books: nextList, dbStatus: 'ok' as DbStatusState, staleSnapshot: false };
+    const expiresAt = Date.now() + ADMIN_READ_CACHE_TTL_MS;
+    adminReadCache.set(`${scopeKey}:admin_books:auth`, { value: payload, expiresAt });
+    adminReadCache.set(`${scopeKey}:admin_books:pub`, { value: payload, expiresAt });
+
+    const pubCacheKey = `${cfg.projectId}:${cfg.databaseId}:books`;
+    const cachedPub = publicReadCache.get(pubCacheKey)?.value as
+      | Array<{ id: string; data: Record<string, unknown>; createTime?: string; updateTime?: string }>
+      | undefined;
+    const prevPubDocs = Array.isArray(cachedPub)
+      ? cachedPub
+      : Array.isArray(lastKnownPublicValues.get(pubCacheKey))
+      ? (lastKnownPublicValues.get(pubCacheKey) as Array<{
+          id: string;
+          data: Record<string, unknown>;
+          createTime?: string;
+          updateTime?: string;
+        }>)
+      : [];
+    warmPublicReadCache(
+      cfg,
+      'books',
+      prevPubDocs.filter((d) => d.id !== id),
+      BOOKS_CACHE_TTL_MS
+    );
+    publicBookFileCache.delete(`${scopeKey}:book_file:${id}`);
+  } else {
+    clearPublicReadCache('books');
   }
 }
 
@@ -631,7 +945,8 @@ async function readPublicCached<T>(
   cfg: FirestoreConfig,
   cacheKey: string,
   loader: () => Promise<T>,
-  ttlMs = PUBLIC_CACHE_TTL_MS
+  ttlMs = PUBLIC_CACHE_TTL_MS,
+  options?: { bypassPreLoaderCooldown?: boolean }
 ): Promise<T> {
   const bypassMockCache = isMockedFetchActive() && !allowQuotaCooldownInMock;
   if (bypassMockCache || ttlMs <= 0) {
@@ -645,7 +960,7 @@ async function readPublicCached<T>(
   }
 
   // Fast-fail or serve last known good state during an active Firestore 429 cooldown window
-  if (isQuotaCooldownActive(cfg)) {
+  if (!options?.bypassPreLoaderCooldown && isQuotaCooldownActive(cfg)) {
     if (cached) {
       return cached.value as T;
     }
@@ -965,10 +1280,34 @@ function buildPublicConfigResponse(cfgObj: PublicSiteConfig, options?: { isAdmin
 
 async function getSiteConfigCached(cfg: FirestoreConfig, env: Env): Promise<PublicSiteConfig> {
   const [raw, emergencyRes, contactOverride] = await Promise.all([
-    readPublicCached(cfg, 'site_config', async () => {
-      const doc = await getDoc<Record<string, unknown>>(cfg, 'site_config/public', { apiKey: cfg.apiKey });
-      return doc?.data || null;
-    }),
+    readPublicCached(
+      cfg,
+      'site_config',
+      async () => {
+        let fallbackReason: Phase1ReadSource = env.DB ? 'firestore_fallback_empty' : 'firestore_no_db';
+        let fallbackDetail: string | undefined;
+        if (env.DB) {
+          try {
+            const d1Raw = await getSiteConfigRawD1(env.DB);
+            if (isValidNonEmptyRecord(d1Raw)) {
+              recordPhase1Read('site_config', 'd1', Object.keys(d1Raw).length);
+              return d1Raw;
+            }
+          } catch (err) {
+            fallbackReason = 'firestore_fallback_error';
+            fallbackDetail = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (isQuotaCooldownActive(cfg)) {
+          throw new FirestoreHttpError(429, 'RESOURCE_EXHAUSTED', 'Quota exceeded (cooldown active).');
+        }
+        const doc = await getDoc<Record<string, unknown>>(cfg, 'site_config/public', { apiKey: cfg.apiKey });
+        recordPhase1Read('site_config', fallbackReason, doc?.data ? 1 : 0, fallbackDetail);
+        return doc?.data || null;
+      },
+      PUBLIC_CACHE_TTL_MS,
+      { bypassPreLoaderCooldown: Boolean(env.DB) }
+    ),
     loadEmergencyConfig(env),
     loadContactOverride(env),
   ]);
@@ -982,9 +1321,41 @@ async function getToolCounterCountCached(cfg: FirestoreConfig): Promise<number> 
   });
 }
 
-async function getPollsCached(cfg: FirestoreConfig) {
-  return readPublicCached(cfg, 'polls', async () =>
-    listCollection<Record<string, unknown>>(cfg, 'polls', { apiKey: cfg.apiKey }, { pageSize: 50, maxDocs: 50 })
+async function getPollsCached(cfg: FirestoreConfig, env?: Env) {
+  return readPublicCached(
+    cfg,
+    'polls',
+    async () => {
+      let fallbackReason: Phase1ReadSource = env?.DB ? 'firestore_fallback_empty' : 'firestore_no_db';
+      let fallbackDetail: string | undefined;
+      if (env?.DB) {
+        try {
+          const d1Polls = await listPollsD1(env.DB);
+          if (d1Polls.length > 0) {
+            pollsReadSourceByScope.set(dbScopeKey(cfg), 'd1');
+            recordPhase1Read('polls', 'd1', d1Polls.length);
+            return d1Polls.map(d1PollToFirestoreShape);
+          }
+        } catch (err) {
+          fallbackReason = 'firestore_fallback_error';
+          fallbackDetail = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (isQuotaCooldownActive(cfg)) {
+        throw new FirestoreHttpError(429, 'RESOURCE_EXHAUSTED', 'Quota exceeded (cooldown active).');
+      }
+      const docs = await listCollection<Record<string, unknown>>(
+        cfg,
+        'polls',
+        { apiKey: cfg.apiKey },
+        { pageSize: 50, maxDocs: 50 }
+      );
+      pollsReadSourceByScope.set(dbScopeKey(cfg), 'firestore');
+      recordPhase1Read('polls', fallbackReason, docs.length, fallbackDetail);
+      return docs;
+    },
+    PUBLIC_CACHE_TTL_MS,
+    { bypassPreLoaderCooldown: Boolean(env?.DB) }
   );
 }
 
@@ -1002,17 +1373,47 @@ async function getApprovedCommentsCached(cfg: FirestoreConfig) {
   );
 }
 
-async function getActiveNewsCached(cfg: FirestoreConfig) {
-  return readPublicCached(cfg, 'news', async () =>
-    runQuery<Record<string, unknown>>(
-      cfg,
-      'news',
-      {
-        filters: [{ fieldPath: 'isActive', op: 'EQUAL', value: true }],
-        limit: 60,
-      },
-      { apiKey: cfg.apiKey }
-    )
+async function getActiveNewsCached(cfg: FirestoreConfig, env?: Env) {
+  return readPublicCached(
+    cfg,
+    'news',
+    async () => {
+      let fallbackReason: Phase1ReadSource = env?.DB ? 'firestore_fallback_empty' : 'firestore_no_db';
+      let fallbackDetail: string | undefined;
+      if (env?.DB) {
+        try {
+          const d1News = await listNewsD1(env.DB, true);
+          if (d1News.length > 0) {
+            recordPhase1Read('news', 'd1', d1News.length);
+            return d1News.map(d1NewsToFirestoreShape);
+          }
+          const hasRows = await hasAnyTableRowsD1(env.DB, 'news');
+          if (hasRows) {
+            recordPhase1Read('news', 'd1', 0, 'table_populated_no_active_items');
+            return [];
+          }
+        } catch (err) {
+          fallbackReason = 'firestore_fallback_error';
+          fallbackDetail = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (isQuotaCooldownActive(cfg)) {
+        throw new FirestoreHttpError(429, 'RESOURCE_EXHAUSTED', 'Quota exceeded (cooldown active).');
+      }
+      const docs = await runQuery<Record<string, unknown>>(
+        cfg,
+        'news',
+        {
+          filters: [{ fieldPath: 'isActive', op: 'EQUAL', value: true }],
+          limit: 60,
+        },
+        { apiKey: cfg.apiKey }
+      );
+      recordPhase1Read('news', fallbackReason, docs.length, fallbackDetail);
+      return docs;
+    },
+    PUBLIC_CACHE_TTL_MS,
+    { bypassPreLoaderCooldown: Boolean(env?.DB) }
   );
 }
 
@@ -1024,6 +1425,7 @@ function serializeNewsDoc(d: { id: string; data: Record<string, unknown>; create
     : 'indigo';
   const sizeRaw = String(n.size || 'md');
   const size = ['sm', 'md', 'lg'].includes(sizeRaw) ? sizeRaw : 'md';
+  const isDraft = Boolean(n.isDraft);
   return {
     id: d.id,
     title: String(n.title || ''),
@@ -1034,18 +1436,44 @@ function serializeNewsDoc(d: { id: string; data: Record<string, unknown>; create
     displaySeconds: Math.max(0, Math.min(600, Math.round(Number(n.displaySeconds ?? (n.isUrgent ? 12 : 0))))),
     startsAt: typeof n.startsAt === 'string' && n.startsAt ? n.startsAt : null,
     endsAt: typeof n.endsAt === 'string' && n.endsAt ? n.endsAt : null,
-    isActive: n.isActive !== false,
+    publishedAt: typeof n.publishedAt === 'string' && n.publishedAt ? n.publishedAt : null,
+    isActive: isDraft ? false : n.isActive !== false,
+    isDraft,
+    showInTicker: n.showInTicker !== false,
+    sortOrder: Math.max(0, Math.min(9999, Math.round(Number(n.sortOrder ?? 10)))),
     createdAt: normalizeIsoTimestamp(n.createdAt || d.createTime),
     updatedAt: normalizeIsoTimestamp(n.updatedAt || d.updateTime || n.createdAt || d.createTime),
   };
 }
 
-async function getPublishedBooksCached(cfg: FirestoreConfig) {
+async function getPublishedBooksCached(cfg: FirestoreConfig, env?: Env) {
   return readPublicCached(
     cfg,
     'books',
-    async () =>
-      runQuery<Record<string, unknown>>(
+    async () => {
+      let fallbackReason: Phase1ReadSource = env?.DB ? 'firestore_fallback_empty' : 'firestore_no_db';
+      let fallbackDetail: string | undefined;
+      if (env?.DB) {
+        try {
+          const d1Books = await listBooksD1(env.DB, true);
+          if (d1Books.length > 0) {
+            recordPhase1Read('books', 'd1', d1Books.length);
+            return d1Books.map(d1BookToFirestoreShape);
+          }
+          const hasRows = await hasAnyTableRowsD1(env.DB, 'books');
+          if (hasRows) {
+            recordPhase1Read('books', 'd1', 0, 'table_populated_no_published_items');
+            return [];
+          }
+        } catch (err) {
+          fallbackReason = 'firestore_fallback_error';
+          fallbackDetail = err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (isQuotaCooldownActive(cfg)) {
+        throw new FirestoreHttpError(429, 'RESOURCE_EXHAUSTED', 'Quota exceeded (cooldown active).');
+      }
+      const docs = await runQuery<Record<string, unknown>>(
         cfg,
         'books',
         {
@@ -1053,8 +1481,12 @@ async function getPublishedBooksCached(cfg: FirestoreConfig) {
           limit: 100,
         },
         { apiKey: cfg.apiKey }
-      ),
-    BOOKS_CACHE_TTL_MS
+      );
+      recordPhase1Read('books', fallbackReason, docs.length, fallbackDetail);
+      return docs;
+    },
+    BOOKS_CACHE_TTL_MS,
+    { bypassPreLoaderCooldown: Boolean(env?.DB) }
   );
 }
 
@@ -1069,6 +1501,7 @@ function serializeBookDoc(
   const subject = subjectRaw === 'js' || subjectRaw === 'py' || subjectRaw === 'fin' ? subjectRaw : 'general';
   const rawPdf = typeof b.pdfUrl === 'string' ? b.pdfUrl : '';
   const isDataPdf = rawPdf.startsWith('data:application/pdf;base64,');
+  const isR2MediaPdf = rawPdf.startsWith('/api/media/');
   const publicPdfUrl = includeRawPdf ? rawPdf : isDataPdf ? `/api/books/${encodeURIComponent(d.id)}/file` : rawPdf;
 
   return {
@@ -1080,7 +1513,7 @@ function serializeBookDoc(
     category: typeof b.category === 'string' ? b.category : '',
     coverUrl: typeof b.coverUrl === 'string' ? b.coverUrl : '',
     pdfUrl: publicPdfUrl,
-    isUploadedPdf: isDataPdf,
+    isUploadedPdf: isDataPdf || isR2MediaPdf,
     fileSize: typeof b.fileSize === 'string' ? b.fileSize : '',
     downloadsCount: Math.max(0, Number(b.downloadsCount || 0)),
     isPublished: b.isPublished !== false,
@@ -1546,14 +1979,26 @@ async function loadDailyBucketFromStore(
         const bucket: DailyAnalyticsBucket = {
           day: dayKey,
           visits: Math.max(0, Number(parsed.visits || 0)),
+          sessions: Math.max(0, Number(parsed.sessions || 0)),
+          durationMsSum: Math.max(0, Number(parsed.durationMsSum || 0)),
+          durationSamples: Math.max(0, Number(parsed.durationSamples || 0)),
           libraryOpens: Math.max(0, Number(parsed.libraryOpens || 0)),
+          questionOpens: Math.max(0, Number(parsed.questionOpens || 0)),
           searches: Math.max(0, Number(parsed.searches || 0)),
           zeroResultSearches: Math.max(0, Number(parsed.zeroResultSearches || 0)),
+          idrisChats: Math.max(0, Number(parsed.idrisChats || 0)),
+          booksViewed: Math.max(0, Number(parsed.booksViewed || 0)),
+          bookDownloads: Math.max(0, Number(parsed.bookDownloads || 0)),
+          studentToolUses:
+            parsed.studentToolUses && typeof parsed.studentToolUses === 'object' ? parsed.studentToolUses : {},
+          sectionCounts:
+            parsed.sectionCounts && typeof parsed.sectionCounts === 'object' ? parsed.sectionCounts : {},
           visitorIds: Array.isArray(parsed.visitorIds) ? parsed.visitorIds.slice(0, 1500) : [],
           flushedVisitorCount: Math.max(0, Number(parsed.flushedVisitorCount || 0)),
           activeUserIds: Array.isArray(parsed.activeUserIds) ? parsed.activeUserIds.slice(0, 500) : [],
           topLevels: parsed.topLevels && typeof parsed.topLevels === 'object' ? parsed.topLevels : {},
           topSearchTerms: parsed.topSearchTerms && typeof parsed.topSearchTerms === 'object' ? parsed.topSearchTerms : {},
+          recentEvents: Array.isArray(parsed.recentEvents) ? parsed.recentEvents.slice(-80) : [],
           updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
         };
         analyticsDailyBucketCache.set(memKey, bucket);
@@ -1570,14 +2015,24 @@ async function loadDailyBucketFromStore(
   const fresh: DailyAnalyticsBucket = {
     day: dayKey,
     visits: 0,
+    sessions: 0,
+    durationMsSum: 0,
+    durationSamples: 0,
     libraryOpens: 0,
+    questionOpens: 0,
     searches: 0,
     zeroResultSearches: 0,
+    idrisChats: 0,
+    booksViewed: 0,
+    bookDownloads: 0,
+    studentToolUses: {},
+    sectionCounts: {},
     visitorIds: [],
     flushedVisitorCount: 0,
     activeUserIds: [],
     topLevels: {},
     topSearchTerms: {},
+    recentEvents: [],
     updatedAt: new Date().toISOString(),
   };
   analyticsDailyBucketCache.set(memKey, fresh);
@@ -1587,7 +2042,7 @@ async function loadDailyBucketFromStore(
   return fresh;
 }
 
-const ANALYTICS_BUFFER_TTL_SECONDS = 30 * 86_400;
+const ANALYTICS_BUFFER_TTL_SECONDS = 95 * 86_400;
 const BACKGROUND_FLUSH_COOLDOWN_MS = 120_000;
 
 async function persistDailyBucket(
@@ -1603,7 +2058,7 @@ async function persistDailyBucket(
   analyticsKnownDaysByScope.set(scope, days);
 
   const payloadStr = JSON.stringify(bucket);
-  const daysStr = JSON.stringify(Array.from(days).sort().slice(-35));
+  const daysStr = JSON.stringify(Array.from(days).sort().slice(-95));
 
   if (env.RATE_LIMIT_KV) {
     await Promise.all([
@@ -1648,7 +2103,7 @@ async function loadAllDailyAnalyticsBuffers(
   const buckets = await Promise.all(
     Array.from(days)
       .sort()
-      .slice(-35)
+      .slice(-95)
       .map((day) => loadDailyBucketFromStore(cfg, env, day))
   );
   return buckets;
@@ -2027,18 +2482,36 @@ async function isDuplicateAnalyticsHit(
   if (input.eventType === 'page_view') {
     windowSec = 1800;
     naturalRawKey = `pv:${input.visitorId}:${(input.path || '/').slice(0, 80)}:${Math.floor(now / 1_800_000)}`;
+  } else if (input.eventType === 'session_start') {
+    windowSec = 1800;
+    naturalRawKey = `ss:${input.visitorId}:${Math.floor(now / 1_800_000)}`;
+  } else if (input.eventType === 'session_heartbeat') {
+    windowSec = 60;
+    naturalRawKey = `sh:${input.visitorId}:${Math.floor(now / 60_000)}`;
   } else if (input.eventType === 'library_open') {
     windowSec = 1800;
     naturalRawKey = `lo:${input.visitorId}:${Math.floor(now / 1_800_000)}`;
   } else if (input.eventType === 'tool_view') {
     windowSec = 1800;
     naturalRawKey = `tv:${input.visitorId}:${Math.floor(now / 1_800_000)}`;
+  } else if (input.eventType === 'student_tool_use') {
+    windowSec = 60;
+    naturalRawKey = `stu:${input.visitorId}:${(input.query || input.path || '').slice(0, 60)}:${Math.floor(now / 60_000)}`;
   } else if (input.eventType === 'level_view') {
     windowSec = 300;
     naturalRawKey = `lv:${input.visitorId}:${input.grade || ''}:${input.section || ''}:${input.chapterNum || 0}:${Math.floor(now / 300_000)}`;
+  } else if (input.eventType === 'question_open') {
+    windowSec = 60;
+    naturalRawKey = `qo:${input.visitorId}:${input.grade || ''}:${input.section || ''}:${(input.query || '').slice(0, 60)}:${Math.floor(now / 60_000)}`;
   } else if (input.eventType === 'library_search') {
     windowSec = 120;
     naturalRawKey = `ls:${input.visitorId}:${(input.query || '').trim().toLowerCase().slice(0, 60)}:${Math.floor(now / 120_000)}`;
+  } else if (input.eventType === 'idris_chat') {
+    windowSec = 20;
+    naturalRawKey = `ic:${input.visitorId}:${Math.floor(now / 20_000)}`;
+  } else if (input.eventType === 'book_view' || input.eventType === 'book_download') {
+    windowSec = 120;
+    naturalRawKey = `bk:${input.eventType}:${input.visitorId}:${(input.query || '').slice(0, 60)}:${Math.floor(now / 120_000)}`;
   } else if (input.eventType === 'user_login') {
     windowSec = 600;
     naturalRawKey = `ul:${input.visitorId}:${input.userId || ''}:${Math.floor(now / 600_000)}`;
@@ -2092,6 +2565,87 @@ async function isDuplicateAnalyticsHit(
   return false;
 }
 
+const userActivityBufferCache = new Map<string, BufferedActivityItem[]>();
+
+async function appendUserBufferedActivity(
+  cfg: FirestoreConfig,
+  env: Env,
+  userId: string,
+  item: BufferedActivityItem
+): Promise<void> {
+  if (!userId || !VALID_ID_RE.test(userId)) return;
+  const scope = dbScopeKey(cfg);
+  const key = `uact:v1:${scope}:${userId}`;
+  let list = userActivityBufferCache.get(key);
+  if (!list) {
+    let raw: string | null = null;
+    if (env.RATE_LIMIT_KV) {
+      raw = await env.RATE_LIMIT_KV.get(key, { type: 'text' }).catch(() => null);
+    } else if (env.EMERGENCY_STORE) {
+      raw = await env.EMERGENCY_STORE.get(key).catch(() => null);
+    }
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        list = Array.isArray(parsed) ? (parsed as BufferedActivityItem[]) : [];
+      } catch {
+        list = [];
+      }
+    } else {
+      list = [];
+    }
+  }
+  const nextList = [item, ...list].slice(0, 60);
+  userActivityBufferCache.set(key, nextList);
+  const payload = JSON.stringify(nextList);
+  if (env.RATE_LIMIT_KV) {
+    await env.RATE_LIMIT_KV.put(key, payload, { expirationTtl: ANALYTICS_BUFFER_TTL_SECONDS }).catch(() => {});
+  } else if (env.EMERGENCY_STORE) {
+    await env.EMERGENCY_STORE.put(key, payload).catch(() => {});
+  }
+}
+
+async function readUserBufferedActivities(
+  cfg: FirestoreConfig,
+  env: Env,
+  userId: string
+): Promise<BufferedActivityItem[]> {
+  if (!userId || !VALID_ID_RE.test(userId)) return [];
+  const scope = dbScopeKey(cfg);
+  const key = `uact:v1:${scope}:${userId}`;
+  const mem = userActivityBufferCache.get(key);
+  if (mem) return mem;
+  let raw: string | null = null;
+  if (env.RATE_LIMIT_KV) {
+    raw = await env.RATE_LIMIT_KV.get(key, { type: 'text' }).catch(() => null);
+  } else if (env.EMERGENCY_STORE) {
+    raw = await env.EMERGENCY_STORE.get(key).catch(() => null);
+  }
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? (parsed as BufferedActivityItem[]) : [];
+    userActivityBufferCache.set(key, list);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+function inferSectionBucketKey(eventType: string, path?: string | null): string {
+  const p = (path || '').toLowerCase();
+  if (eventType === 'idris_chat' || p.includes('idris')) return 'idris';
+  if (eventType === 'student_tool_use' || eventType === 'tool_view' || p.includes('tools') || p.includes('student-tools')) {
+    return 'student_tools';
+  }
+  if (eventType === 'book_view' || eventType === 'book_download' || p.includes('books')) return 'books';
+  if (p.includes('news')) return 'news';
+  if (eventType === 'library_open' || eventType === 'level_view' || eventType === 'question_open' || eventType === 'library_search' || p.includes('library')) {
+    return 'library';
+  }
+  return 'home';
+}
+
 async function recordAnalyticsEvent(
   cfg: FirestoreConfig,
   env: Env,
@@ -2105,6 +2659,7 @@ async function recordAnalyticsEvent(
     chapterNum?: number | null;
     query?: string | null;
     resultsCount?: number | null;
+    durationMs?: number | null;
     eventId?: string | null;
   }
 ): Promise<{ deduplicated: boolean; buffered: boolean }> {
@@ -2131,10 +2686,34 @@ async function recordAnalyticsEvent(
     bucket.activeUserIds.push(input.userId);
   }
 
+  const sectionKey = inferSectionBucketKey(input.eventType, input.path);
+  bucket.sectionCounts[sectionKey] = (bucket.sectionCounts[sectionKey] || 0) + 1;
+
   if (input.eventType === 'page_view') {
     bucket.visits += 1;
+  } else if (input.eventType === 'session_start') {
+    bucket.sessions += 1;
+  } else if (input.eventType === 'session_heartbeat') {
+    const dur = typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
+      ? Math.round(input.durationMs)
+      : 0;
+    if (dur >= 1000 && dur <= 1_800_000) {
+      bucket.durationMsSum += dur;
+      bucket.durationSamples += 1;
+    }
   } else if (input.eventType === 'library_open') {
     bucket.libraryOpens += 1;
+  } else if (input.eventType === 'question_open') {
+    bucket.questionOpens += 1;
+  } else if (input.eventType === 'student_tool_use') {
+    const toolKey = (typeof input.query === 'string' && input.query.trim() ? input.query.trim() : 'general').slice(0, 64);
+    bucket.studentToolUses[toolKey] = (bucket.studentToolUses[toolKey] || 0) + 1;
+  } else if (input.eventType === 'idris_chat') {
+    bucket.idrisChats += 1;
+  } else if (input.eventType === 'book_view') {
+    bucket.booksViewed += 1;
+  } else if (input.eventType === 'book_download') {
+    bucket.bookDownloads += 1;
   } else if (input.eventType === 'level_view' && input.grade && input.section && typeof input.chapterNum === 'number' && Number.isFinite(input.chapterNum)) {
     const ch = Math.max(1, Math.min(500, Math.round(input.chapterNum)));
     const lvlKey = `${input.grade}_${input.section}_${ch}`;
@@ -2154,7 +2733,27 @@ async function recordAnalyticsEvent(
     }
   }
 
-  bucket.updatedAt = new Date().toISOString();
+  const nowIso = new Date().toISOString();
+  const activityEntry: BufferedActivityItem = {
+    id: generateId('ev'),
+    eventType: input.eventType,
+    userId: input.userId && VALID_ID_RE.test(input.userId) ? input.userId : null,
+    visitorId: cleanVisitorId,
+    path: input.path ? input.path.slice(0, 140) : null,
+    grade: input.grade || null,
+    section: input.section || null,
+    chapterNum: typeof input.chapterNum === 'number' && Number.isFinite(input.chapterNum) ? input.chapterNum : null,
+    query: input.query ? input.query.slice(0, 120) : null,
+    durationMs: typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) ? Math.round(input.durationMs) : null,
+    createdAt: nowIso,
+  };
+  bucket.recentEvents = [activityEntry, ...(bucket.recentEvents || [])].slice(0, 80);
+
+  if (activityEntry.userId) {
+    await appendUserBufferedActivity(cfg, env, activityEntry.userId, activityEntry);
+  }
+
+  bucket.updatedAt = nowIso;
   await persistDailyBucket(cfg, env, bucket);
   return { deduplicated: false, buffered: true };
 }
@@ -2679,6 +3278,7 @@ function computeDashboardAnalytics(params: {
   range: string;
   fromParam?: string | null;
   toParam?: string | null;
+  activityType?: string | null;
   trackingStartedAt: string;
   events: Array<{ id: string; data: Record<string, unknown> }>;
   dailyDocs?: Array<{ id: string; data: Record<string, unknown> }>;
@@ -2689,6 +3289,10 @@ function computeDashboardAnalytics(params: {
   toolRuns: Array<{ id: string; data: Record<string, unknown> }>;
   comments: Array<{ id: string; data: Record<string, unknown> }>;
   polls: Array<{ id: string; data: Record<string, unknown> }>;
+  books?: Array<{ id: string; data: Record<string, unknown> }>;
+  news?: Array<{ id: string; data: Record<string, unknown> }>;
+  pushSubscriptions?: Array<{ id: string; data: Record<string, unknown> }>;
+  notificationLogs?: Array<{ id: string; data: Record<string, unknown> }>;
   toolLikesCount: number;
 }) {
   const now = new Date();
@@ -2702,6 +3306,9 @@ function computeDashboardAnalytics(params: {
     }
     case '30d':
       fromMs = toMs - 30 * 24 * 3600_000;
+      break;
+    case '90d':
+      fromMs = toMs - 90 * 24 * 3600_000;
       break;
     case 'year':
       fromMs = toMs - 365 * 24 * 3600_000;
@@ -2722,27 +3329,68 @@ function computeDashboardAnalytics(params: {
   const periodLen = Math.max(24 * 3600_000, toMs - fromMs);
   const prevFromMs = fromMs - periodLen;
   const prevToMs = fromMs;
+  const activityFilter = params.activityType && params.activityType !== 'all' ? params.activityType.trim() : null;
 
   const uniqueSet = new Set<string>();
   const prevUniqueSet = new Set<string>();
   const activeUserSet = new Set<string>();
+  const dauSet = new Set<string>();
+  const wauSet = new Set<string>();
+  const mauSet = new Set<string>();
+  const todayCairo = toCairoDayKey(now.getTime());
+  const weekCutoffDay = toCairoDayKey(now.getTime() - 6 * 24 * 3600_000);
+  const monthCutoffDay = toCairoDayKey(now.getTime() - 29 * 24 * 3600_000);
+
   const levelMap = new Map<string, { grade: string; section: string; chapterNum: number; views: number }>();
   const searchMap = new Map<string, { query: string; count: number; zeroResults: number }>();
-  const dayMap = new Map<string, { day: string; visitors: Set<string>; visits: number; libraryOpens: number; searches: number }>();
+  const studentToolMap = new Map<string, number>();
+  const sectionCountMap = new Map<string, number>();
+  const userGrowthDayMap = new Map<string, number>();
+  const feedItems: BufferedActivityItem[] = [];
+  const dayMap = new Map<
+    string,
+    {
+      day: string;
+      visitors: Set<string>;
+      activeUsers: Set<string>;
+      visits: number;
+      sessions: number;
+      libraryOpens: number;
+      searches: number;
+      toolUses: number;
+      idrisChats: number;
+    }
+  >();
 
   let totalVisits = 0;
   let prevTotalVisits = 0;
+  let sessionsCount = 0;
+  let durationMsSum = 0;
+  let durationSamples = 0;
   let libraryOpens = 0;
+  let questionOpens = 0;
   let searches = 0;
   let zeroResultSearches = 0;
+  let idrisChats = 0;
+  let booksViewed = 0;
+  let bookDownloadsFromEvents = 0;
 
   for (const evDoc of params.events) {
     const e = evDoc.data;
     const ts = Date.parse(normalizeIsoTimestamp(e.createdAt));
     if (!Number.isFinite(ts)) continue;
     const vid = String(e.visitorId || '');
-    const uid = typeof e.userId === 'string' ? e.userId : null;
+    const uid = typeof e.userId === 'string' && e.userId ? e.userId : null;
     const evType = String(e.eventType || '');
+    const evDayKey = toCairoDayKey(ts);
+
+    if (uid) {
+      if (evDayKey === todayCairo) dauSet.add(uid);
+      if (evDayKey >= weekCutoffDay) wauSet.add(uid);
+      if (evDayKey >= monthCutoffDay) mauSet.add(uid);
+    }
+
+    if (activityFilter && evType !== activityFilter) continue;
 
     if (ts >= prevFromMs && ts < prevToMs) {
       if (vid) prevUniqueSet.add(vid);
@@ -2754,22 +3402,51 @@ function computeDashboardAnalytics(params: {
     if (vid) uniqueSet.add(vid);
     if (uid) activeUserSet.add(uid);
 
-    const dayKey = toCairoDayKey(ts);
-    const dayEntry = dayMap.get(dayKey) || {
-      day: dayKey,
+    const dayEntry = dayMap.get(evDayKey) || {
+      day: evDayKey,
       visitors: new Set<string>(),
+      activeUsers: new Set<string>(),
       visits: 0,
+      sessions: 0,
       libraryOpens: 0,
       searches: 0,
+      toolUses: 0,
+      idrisChats: 0,
     };
     if (vid) dayEntry.visitors.add(vid);
+    if (uid) dayEntry.activeUsers.add(uid);
+
+    const secKey = inferSectionBucketKey(evType, typeof e.path === 'string' ? e.path : null);
+    sectionCountMap.set(secKey, (sectionCountMap.get(secKey) || 0) + 1);
 
     if (evType === 'page_view') {
       totalVisits += 1;
       dayEntry.visits += 1;
+    } else if (evType === 'session_start') {
+      sessionsCount += 1;
+      dayEntry.sessions += 1;
+    } else if (evType === 'session_heartbeat') {
+      const dur = Number(e.durationMs || 0);
+      if (Number.isFinite(dur) && dur >= 1000 && dur <= 1_800_000) {
+        durationMsSum += dur;
+        durationSamples += 1;
+      }
     } else if (evType === 'library_open') {
       libraryOpens += 1;
       dayEntry.libraryOpens += 1;
+    } else if (evType === 'question_open') {
+      questionOpens += 1;
+    } else if (evType === 'student_tool_use') {
+      dayEntry.toolUses += 1;
+      const toolKey = typeof e.query === 'string' && e.query.trim() ? e.query.trim() : 'general';
+      studentToolMap.set(toolKey, (studentToolMap.get(toolKey) || 0) + 1);
+    } else if (evType === 'idris_chat') {
+      idrisChats += 1;
+      dayEntry.idrisChats += 1;
+    } else if (evType === 'book_view') {
+      booksViewed += 1;
+    } else if (evType === 'book_download') {
+      bookDownloadsFromEvents += 1;
     } else if (evType === 'level_view' && e.grade && e.section && e.chapterNum) {
       const k = `${String(e.grade)}_${String(e.section)}_${Number(e.chapterNum)}`;
       const existing = levelMap.get(k) || {
@@ -2794,128 +3471,269 @@ function computeDashboardAnalytics(params: {
       }
     }
 
-    dayMap.set(dayKey, dayEntry);
+    dayMap.set(evDayKey, dayEntry);
   }
 
   // Merge historical aggregated daily counts from analytics_daily (monotonic Math.max per day)
   const dailySummaryMap = new Map<
     string,
-    { day: string; visits: number; uniqueVisitors: number; libraryOpens: number; searches: number }
+    {
+      day: string;
+      visits: number;
+      uniqueVisitors: number;
+      sessions: number;
+      activeUsers: number;
+      libraryOpens: number;
+      searches: number;
+      toolUses: number;
+      idrisChats: number;
+      newUsers: number;
+    }
   >();
   for (const [dayKey, d] of dayMap.entries()) {
     dailySummaryMap.set(dayKey, {
       day: dayKey,
       visits: d.visits,
       uniqueVisitors: d.visitors.size,
+      sessions: d.sessions,
+      activeUsers: d.activeUsers.size,
       libraryOpens: d.libraryOpens,
       searches: d.searches,
+      toolUses: d.toolUses,
+      idrisChats: d.idrisChats,
+      newUsers: 0,
     });
   }
 
   let dailyAggUniqueSum = 0;
   let prevDailyAggUniqueSum = 0;
-  for (const dailyDoc of params.dailyDocs || []) {
-    const rawDay = String(dailyDoc.data.id || dailyDoc.id || '').slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDay)) continue;
-    const dayStartMs = Date.parse(`${rawDay}T00:00:00.000Z`);
-    const dayEndMs = Date.parse(`${rawDay}T23:59:59.999Z`);
-    if (!Number.isFinite(dayStartMs)) continue;
+  if (!activityFilter) {
+    for (const dailyDoc of params.dailyDocs || []) {
+      const rawDay = String(dailyDoc.data.id || dailyDoc.id || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDay)) continue;
+      const dayStartMs = Date.parse(`${rawDay}T00:00:00.000Z`);
+      const dayEndMs = Date.parse(`${rawDay}T23:59:59.999Z`);
+      if (!Number.isFinite(dayStartMs)) continue;
 
-    const dVisits = Math.max(0, Number(dailyDoc.data.visits || 0));
-    const dUnique = Math.max(0, Number(dailyDoc.data.uniqueVisitors || 0));
-    const dOpens = Math.max(0, Number(dailyDoc.data.libraryOpens || 0));
-    const dSearches = Math.max(0, Number(dailyDoc.data.searches || 0));
+      const dVisits = Math.max(0, Number(dailyDoc.data.visits || 0));
+      const dUnique = Math.max(0, Number(dailyDoc.data.uniqueVisitors || 0));
+      const dOpens = Math.max(0, Number(dailyDoc.data.libraryOpens || 0));
+      const dSearches = Math.max(0, Number(dailyDoc.data.searches || 0));
 
-    if (dayEndMs >= prevFromMs && dayStartMs < prevToMs) {
-      prevDailyAggUniqueSum += dUnique;
-      prevTotalVisits += Math.max(0, dVisits - (dayMap.get(rawDay)?.visits || 0));
+      if (dayEndMs >= prevFromMs && dayStartMs < prevToMs) {
+        prevDailyAggUniqueSum += dUnique;
+        prevTotalVisits += Math.max(0, dVisits - (dayMap.get(rawDay)?.visits || 0));
+      }
+      if (dayEndMs < fromMs || dayStartMs > toMs) continue;
+
+      dailyAggUniqueSum += dUnique;
+      const existing = dailySummaryMap.get(rawDay) || {
+        day: rawDay,
+        visits: 0,
+        uniqueVisitors: 0,
+        sessions: 0,
+        activeUsers: 0,
+        libraryOpens: 0,
+        searches: 0,
+        toolUses: 0,
+        idrisChats: 0,
+        newUsers: 0,
+      };
+      const nextVisits = Math.max(existing.visits, dVisits);
+      const nextOpens = Math.max(existing.libraryOpens, dOpens);
+      const nextSearches = Math.max(existing.searches, dSearches);
+      const nextUnique = Math.max(existing.uniqueVisitors, dUnique);
+
+      if (nextVisits > existing.visits) totalVisits += nextVisits - existing.visits;
+      if (nextOpens > existing.libraryOpens) libraryOpens += nextOpens - existing.libraryOpens;
+      if (nextSearches > existing.searches) searches += nextSearches - existing.searches;
+
+      dailySummaryMap.set(rawDay, {
+        ...existing,
+        visits: nextVisits,
+        uniqueVisitors: nextUnique,
+        libraryOpens: nextOpens,
+        searches: nextSearches,
+      });
     }
-    if (dayEndMs < fromMs || dayStartMs > toMs) continue;
-
-    dailyAggUniqueSum += dUnique;
-    const existing = dailySummaryMap.get(rawDay) || {
-      day: rawDay,
-      visits: 0,
-      uniqueVisitors: 0,
-      libraryOpens: 0,
-      searches: 0,
-    };
-    const nextVisits = Math.max(existing.visits, dVisits);
-    const nextOpens = Math.max(existing.libraryOpens, dOpens);
-    const nextSearches = Math.max(existing.searches, dSearches);
-    const nextUnique = Math.max(existing.uniqueVisitors, dUnique);
-
-    if (nextVisits > existing.visits) totalVisits += nextVisits - existing.visits;
-    if (nextOpens > existing.libraryOpens) libraryOpens += nextOpens - existing.libraryOpens;
-    if (nextSearches > existing.searches) searches += nextSearches - existing.searches;
-
-    dailySummaryMap.set(rawDay, {
-      day: rawDay,
-      visits: nextVisits,
-      uniqueVisitors: nextUnique,
-      libraryOpens: nextOpens,
-      searches: nextSearches,
-    });
   }
 
-  // Merge un-flushed daily telemetry buffers (plus aggregated topLevels / topSearchTerms / activeUserIds)
+  // Merge un-flushed daily telemetry buffers (including DAU/WAU/MAU, sessions, duration samples, tool & Idris stats)
   for (const buf of params.liveBuffers || []) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(buf.day)) continue;
+
+    for (const uid of buf.activeUserIds || []) {
+      if (buf.day === todayCairo) dauSet.add(uid);
+      if (buf.day >= weekCutoffDay) wauSet.add(uid);
+      if (buf.day >= monthCutoffDay) mauSet.add(uid);
+    }
+
     const dayStartMs = Date.parse(`${buf.day}T00:00:00.000Z`);
     const dayEndMs = Date.parse(`${buf.day}T23:59:59.999Z`);
     if (!Number.isFinite(dayStartMs)) continue;
 
     const unFlushedUnique = Math.max(0, buf.visitorIds.length - buf.flushedVisitorCount);
     if (dayEndMs >= prevFromMs && dayStartMs < prevToMs) {
-      prevTotalVisits += buf.visits;
-      prevDailyAggUniqueSum += unFlushedUnique;
+      if (!activityFilter || activityFilter === 'page_view') {
+        prevTotalVisits += buf.visits;
+        prevDailyAggUniqueSum += unFlushedUnique;
+      }
       continue;
     }
     if (dayEndMs < fromMs || dayStartMs > toMs) continue;
 
-    totalVisits += buf.visits;
-    libraryOpens += buf.libraryOpens;
-    searches += buf.searches;
-    zeroResultSearches += buf.zeroResultSearches;
-    dailyAggUniqueSum += unFlushedUnique;
-
-    for (const vid of buf.visitorIds) uniqueSet.add(vid);
-    for (const uid of buf.activeUserIds) activeUserSet.add(uid);
-
-    for (const [lvlKey, lvlVal] of Object.entries(buf.topLevels || {})) {
-      const cur = levelMap.get(lvlKey) || { ...lvlVal, views: 0 };
-      cur.views += Math.max(0, Number(lvlVal.views || 0));
-      levelMap.set(lvlKey, cur);
-    }
-    for (const [termKey, termVal] of Object.entries(buf.topSearchTerms || {})) {
-      const cur = searchMap.get(termKey) || { query: termVal.query, count: 0, zeroResults: 0 };
-      cur.count += Math.max(0, Number(termVal.count || 0));
-      cur.zeroResults += Math.max(0, Number(termVal.zeroResults || 0));
-      searchMap.set(termKey, cur);
+    const bufEvents = Array.isArray(buf.recentEvents) ? buf.recentEvents : [];
+    for (const ev of bufEvents) {
+      if (!activityFilter || ev.eventType === activityFilter) {
+        feedItems.push(ev);
+      }
     }
 
-    const existing = dailySummaryMap.get(buf.day) || {
-      day: buf.day,
-      visits: 0,
-      uniqueVisitors: 0,
-      libraryOpens: 0,
-      searches: 0,
-    };
-    dailySummaryMap.set(buf.day, {
-      day: buf.day,
-      visits: existing.visits + buf.visits,
-      uniqueVisitors: Math.max(existing.uniqueVisitors + unFlushedUnique, buf.visitorIds.length),
-      libraryOpens: existing.libraryOpens + buf.libraryOpens,
-      searches: existing.searches + buf.searches,
-    });
+    if (!activityFilter) {
+      totalVisits += buf.visits;
+      sessionsCount += Math.max(0, Number(buf.sessions || 0));
+      durationMsSum += Math.max(0, Number(buf.durationMsSum || 0));
+      durationSamples += Math.max(0, Number(buf.durationSamples || 0));
+      libraryOpens += buf.libraryOpens;
+      questionOpens += Math.max(0, Number(buf.questionOpens || 0));
+      searches += buf.searches;
+      zeroResultSearches += buf.zeroResultSearches;
+      idrisChats += Math.max(0, Number(buf.idrisChats || 0));
+      booksViewed += Math.max(0, Number(buf.booksViewed || 0));
+      bookDownloadsFromEvents += Math.max(0, Number(buf.bookDownloads || 0));
+      dailyAggUniqueSum += unFlushedUnique;
+
+      for (const [toolKey, count] of Object.entries(buf.studentToolUses || {})) {
+        studentToolMap.set(toolKey, (studentToolMap.get(toolKey) || 0) + Math.max(0, Number(count || 0)));
+      }
+      for (const [secKey, count] of Object.entries(buf.sectionCounts || {})) {
+        sectionCountMap.set(secKey, (sectionCountMap.get(secKey) || 0) + Math.max(0, Number(count || 0)));
+      }
+      for (const vid of buf.visitorIds) uniqueSet.add(vid);
+      for (const uid of buf.activeUserIds) activeUserSet.add(uid);
+
+      for (const [lvlKey, lvlVal] of Object.entries(buf.topLevels || {})) {
+        const cur = levelMap.get(lvlKey) || { ...lvlVal, views: 0 };
+        cur.views += Math.max(0, Number(lvlVal.views || 0));
+        levelMap.set(lvlKey, cur);
+      }
+      for (const [termKey, termVal] of Object.entries(buf.topSearchTerms || {})) {
+        const cur = searchMap.get(termKey) || { query: termVal.query, count: 0, zeroResults: 0 };
+        cur.count += Math.max(0, Number(termVal.count || 0));
+        cur.zeroResults += Math.max(0, Number(termVal.zeroResults || 0));
+        searchMap.set(termKey, cur);
+      }
+
+      const bufToolUses = Object.values(buf.studentToolUses || {}).reduce((s, n) => s + Math.max(0, Number(n || 0)), 0);
+      const existing = dailySummaryMap.get(buf.day) || {
+        day: buf.day,
+        visits: 0,
+        uniqueVisitors: 0,
+        sessions: 0,
+        activeUsers: 0,
+        libraryOpens: 0,
+        searches: 0,
+        toolUses: 0,
+        idrisChats: 0,
+        newUsers: 0,
+      };
+      dailySummaryMap.set(buf.day, {
+        day: buf.day,
+        visits: existing.visits + buf.visits,
+        uniqueVisitors: Math.max(existing.uniqueVisitors + unFlushedUnique, buf.visitorIds.length),
+        sessions: existing.sessions + Math.max(0, Number(buf.sessions || 0)),
+        activeUsers: Math.max(existing.activeUsers, (buf.activeUserIds || []).length),
+        libraryOpens: existing.libraryOpens + buf.libraryOpens,
+        searches: existing.searches + buf.searches,
+        toolUses: existing.toolUses + bufToolUses,
+        idrisChats: existing.idrisChats + Math.max(0, Number(buf.idrisChats || 0)),
+        newUsers: existing.newUsers,
+      });
+    } else {
+      const matching = bufEvents.filter((e) => e.eventType === activityFilter);
+      const matchingVisitors = new Set(matching.map((e) => e.visitorId).filter(Boolean));
+      const matchingUsers = new Set(matching.map((e) => e.userId).filter((u): u is string => Boolean(u)));
+      for (const vid of matchingVisitors) uniqueSet.add(vid);
+      for (const uid of matchingUsers) activeUserSet.add(uid);
+      if (matching.length > 0) {
+        const existing = dailySummaryMap.get(buf.day) || {
+          day: buf.day,
+          visits: 0,
+          uniqueVisitors: 0,
+          sessions: 0,
+          activeUsers: 0,
+          libraryOpens: 0,
+          searches: 0,
+          toolUses: 0,
+          idrisChats: 0,
+          newUsers: 0,
+        };
+        if (activityFilter === 'page_view') totalVisits += matching.length;
+        if (activityFilter === 'session_start') sessionsCount += matching.length;
+        if (activityFilter === 'library_open') libraryOpens += matching.length;
+        if (activityFilter === 'question_open') questionOpens += matching.length;
+        if (activityFilter === 'library_search') searches += matching.length;
+        if (activityFilter === 'idris_chat') idrisChats += matching.length;
+        if (activityFilter === 'book_view') booksViewed += matching.length;
+        if (activityFilter === 'book_download') bookDownloadsFromEvents += matching.length;
+        if (activityFilter === 'student_tool_use') {
+          for (const ev of matching) {
+            const tk = ev.query || 'general';
+            studentToolMap.set(tk, (studentToolMap.get(tk) || 0) + 1);
+          }
+        }
+        dailySummaryMap.set(buf.day, {
+          ...existing,
+          visits: activityFilter === 'page_view' ? existing.visits + matching.length : existing.visits,
+          sessions: activityFilter === 'session_start' ? existing.sessions + matching.length : existing.sessions,
+          libraryOpens: activityFilter === 'library_open' ? existing.libraryOpens + matching.length : existing.libraryOpens,
+          searches: activityFilter === 'library_search' ? existing.searches + matching.length : existing.searches,
+          toolUses: activityFilter === 'student_tool_use' ? existing.toolUses + matching.length : existing.toolUses,
+          idrisChats: activityFilter === 'idris_chat' ? existing.idrisChats + matching.length : existing.idrisChats,
+          uniqueVisitors: Math.max(existing.uniqueVisitors, matchingVisitors.size),
+          activeUsers: Math.max(existing.activeUsers, matchingUsers.size),
+        });
+      }
+    }
   }
 
   let newInPeriod = 0;
   let prevNewInPeriod = 0;
+  let bac1Users = 0;
+  let bac2Users = 0;
+  let unclassifiedUsers = 0;
   for (const u of params.users) {
+    const g = normalizeAdminGrade(u.data.grade);
+    if (g === 'bac1') bac1Users += 1;
+    else if (g === 'bac2') bac2Users += 1;
+    else unclassifiedUsers += 1;
+
     const ts = Date.parse(normalizeIsoTimestamp(u.data.createdAt));
-    if (ts >= fromMs && ts <= toMs) newInPeriod += 1;
-    else if (ts >= prevFromMs && ts < prevToMs) prevNewInPeriod += 1;
+    if (Number.isFinite(ts)) {
+      if (ts >= fromMs && ts <= toMs) {
+        newInPeriod += 1;
+        const uDay = toCairoDayKey(ts);
+        userGrowthDayMap.set(uDay, (userGrowthDayMap.get(uDay) || 0) + 1);
+      } else if (ts >= prevFromMs && ts < prevToMs) {
+        prevNewInPeriod += 1;
+      }
+    }
+  }
+
+  for (const [uDay, count] of userGrowthDayMap.entries()) {
+    const existing = dailySummaryMap.get(uDay) || {
+      day: uDay,
+      visits: 0,
+      uniqueVisitors: 0,
+      sessions: 0,
+      activeUsers: 0,
+      libraryOpens: 0,
+      searches: 0,
+      toolUses: 0,
+      idrisChats: 0,
+      newUsers: 0,
+    };
+    dailySummaryMap.set(uDay, { ...existing, newUsers: existing.newUsers + count });
   }
 
   let totalCopies = 0;
@@ -2945,34 +3763,88 @@ function computeDashboardAnalytics(params: {
     durSum += Math.max(0, Number(tr.data.durationMs || 0));
   }
 
+  const booksList = params.books || [];
+  const publishedBooksCount = booksList.filter((b) => b.data.isPublished !== false).length;
+  const totalBookDownloads =
+    booksList.reduce((s, b) => s + Math.max(0, Number(b.data.downloadsCount || 0)), 0) || bookDownloadsFromEvents;
+  const newsList = params.news || [];
+  const publishedNewsCount = newsList.filter((n) => !n.data.isDraft && n.data.isActive !== false).length;
+  const activePushSubscribers = (params.pushSubscriptions || []).filter((p) => p.data.enabled === true).length;
+  const notificationsSent = (params.notificationLogs || []).reduce(
+    (s, l) => s + Math.max(0, Number(l.data.sentCount || 0)),
+    0
+  );
+
+  const studentToolBreakdown = Array.from(studentToolMap.entries())
+    .map(([toolKey, count]) => ({ toolKey, count }))
+    .sort((a, b) => b.count - a.count);
+  const totalStudentToolUses = studentToolBreakdown.reduce((s, item) => s + item.count, 0);
+
+  const computedSessions = Math.max(sessionsCount, uniqueSet.size, dailyAggUniqueSum);
+
   return {
     range: params.range || '7d',
     from: new Date(fromMs).toISOString(),
     to: new Date(toMs).toISOString(),
     trackingStartedAt: params.trackingStartedAt,
+    lastUpdatedAt: now.toISOString(),
     visitors: {
       uniqueVisitors: Math.max(uniqueSet.size, dailyAggUniqueSum),
       prevUniqueVisitors: Math.max(prevUniqueSet.size, prevDailyAggUniqueSum),
       totalVisits,
       prevTotalVisits,
-      sessions: Math.max(uniqueSet.size, dailyAggUniqueSum),
+      sessions: computedSessions,
+      explicitSessions: sessionsCount,
+      avgSessionDurationMs: durationSamples > 0 ? Math.round(durationMsSum / durationSamples) : null,
     },
     users: {
       totalRegistered: params.users.length,
       newInPeriod,
       prevNewInPeriod,
       activeUsers: activeUserSet.size,
+      dau: dauSet.size,
+      wau: wauSet.size,
+      mau: mauSet.size,
       completedSubscribers,
       totalOrders: params.orders.length,
     },
     library: {
       opens: libraryOpens,
+      questionOpens,
       searches,
       zeroResultSearches,
       totalCopies,
       topLevels: Array.from(levelMap.values()).sort((a, b) => b.views - a.views).slice(0, 8),
       topSearchTerms: Array.from(searchMap.values()).sort((a, b) => b.count - a.count).slice(0, 10),
     },
+    studentTools: {
+      totalUses: totalStudentToolUses,
+      breakdown: studentToolBreakdown,
+    },
+    idris: {
+      totalChats: idrisChats,
+    },
+    booksActivity: {
+      views: booksViewed,
+      downloads: totalBookDownloads,
+    },
+    contentSummary: {
+      publishedBooksCount,
+      totalBooksCount: booksList.length,
+      totalBookDownloads,
+      publishedNewsCount,
+      totalNewsCount: newsList.length,
+      activePushSubscribers,
+      notificationsSent,
+    },
+    gradeDistribution: {
+      bac1: bac1Users,
+      bac2: bac2Users,
+      unclassified: unclassifiedUsers,
+    },
+    sectionDistribution: Array.from(sectionCountMap.entries())
+      .map(([sectionKey, count]) => ({ sectionKey, count }))
+      .sort((a, b) => b.count - a.count),
     tool: {
       totalRuns: params.toolRuns.length,
       succeededRuns,
@@ -2985,6 +3857,7 @@ function computeDashboardAnalytics(params: {
       totalComments: params.comments.length,
       totalPollVotes,
     },
+    recentEvents: feedItems.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 40),
     timeline: Array.from(dailySummaryMap.values()).sort((a, b) => a.day.localeCompare(b.day)),
   };
 }
@@ -3087,6 +3960,7 @@ export async function handleApiRequest(
           engine: 'firebase-firestore',
           latencyMs: probe.latencyMs,
           kvRateLimit: Boolean(env.RATE_LIMIT_KV),
+          r2Configured: Boolean(env.MEDIA_BUCKET),
           serverTime: new Date().toISOString(),
         });
       } catch (err) {
@@ -3099,6 +3973,7 @@ export async function handleApiRequest(
             ok: false,
             engine: 'firebase-firestore',
             kvRateLimit: Boolean(env.RATE_LIMIT_KV),
+            r2Configured: Boolean(env.MEDIA_BUCKET),
             error: err instanceof Error ? err.message : 'تعذر الاتصال بقاعدة بيانات Firestore.',
           },
           503
@@ -3219,7 +4094,7 @@ export async function handleApiRequest(
             readPublicCached(cfg, `library:${grade}:${section}`, () => loadMergedLibrarySection(cfg, grade, section))
           ),
           safePublicWithFallback([] as Array<{ id: string; data: Record<string, unknown>; createTime?: string }>, () =>
-            getPollsCached(cfg)
+            getPollsCached(cfg, env)
           ),
           safePublicWithFallback([] as Array<{ id: string; data: Record<string, unknown>; createTime?: string }>, () =>
             getApprovedCommentsCached(cfg)
@@ -3264,18 +4139,32 @@ export async function handleApiRequest(
 
       let pollUserChoice: string | null = null;
       let commentLikedSet = new Set<string>();
+      const pollsFromD1 = pollsReadSourceByScope.get(dbScopeKey(cfg)) === 'd1' && Boolean(env.DB);
       if (currentUser && idToken) {
-        const [voteDoc, likedIds] = await Promise.all([
+        const [voteChoice, likedIds] = await Promise.all([
           targetPollDoc
-            ? getDoc<{ choice?: string }>(cfg, `polls/${targetPollDoc.id}/votes/${currentUser.id}`, { idToken }).catch(() => null)
+            ? pollsFromD1 && env.DB
+              ? getUserPollVoteD1(env.DB, targetPollDoc.id, currentUser.id)
+                  .then((choice) => {
+                    recordPhase1Read('poll_vote', 'd1', choice ? 1 : 0);
+                    return choice;
+                  })
+                  .catch(() => null)
+              : getDoc<{ choice?: string }>(cfg, `polls/${targetPollDoc.id}/votes/${currentUser.id}`, { idToken })
+                  .then((voteDoc) => {
+                    const c = voteDoc?.data.choice ? String(voteDoc.data.choice) : null;
+                    recordPhase1Read('poll_vote', env.DB ? 'firestore_fallback_empty' : 'firestore_no_db', c ? 1 : 0);
+                    return c;
+                  })
+                  .catch(() => null)
             : Promise.resolve(null),
           preSortedCommentDocs.length > 0
             ? getApprovedCommentLikesForUser(cfg, idToken, currentUser.id, preSortedCommentDocs).catch(() => new Set<string>())
             : Promise.resolve(new Set<string>()),
         ]);
         commentLikedSet = likedIds;
-        if (voteDoc?.data.choice) {
-          pollUserChoice = String(voteDoc.data.choice);
+        if (voteChoice) {
+          pollUserChoice = voteChoice;
         }
       }
 
@@ -3338,14 +4227,15 @@ export async function handleApiRequest(
       const nowMs = Date.now();
       const newsDocsRes = await safePublicWithFallback(
         [] as Array<{ id: string; data: Record<string, unknown>; createTime?: string; updateTime?: string }>,
-        () => getActiveNewsCached(cfg)
+        () => getActiveNewsCached(cfg, env)
       );
       const news = newsDocsRes.value
         .map((d) => serializeNewsDoc(d))
         .filter((item) => isNewsItemCurrentlyValid(item, nowMs))
         .sort((a, b) => {
           if (a.isUrgent !== b.isUrgent) return a.isUrgent ? -1 : 1;
-          return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+          if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+          return Date.parse(b.publishedAt || b.createdAt) - Date.parse(a.publishedAt || a.createdAt);
         });
       return jsonResponse(
         ctx,
@@ -3359,10 +4249,44 @@ export async function handleApiRequest(
       );
     }
 
+    if (method === 'GET' && path.startsWith('/api/media/')) {
+      const encodedTail = path.slice('/api/media/'.length);
+      let decodedKey = '';
+      try {
+        decodedKey = encodedTail
+          .split('/')
+          .map((seg) => decodeURIComponent(seg))
+          .join('/');
+      } catch {
+        return jsonResponse(ctx, { error: 'مسار الملف غير صالح.' }, 400);
+      }
+      if (!isValidR2Key(decodedKey)) {
+        return jsonResponse(ctx, { error: 'معرف الملف غير صالح.' }, 400);
+      }
+      const obj = await getR2ObjectWithMetrics(env.MEDIA_BUCKET, decodedKey);
+      if (!obj) {
+        return jsonResponse(ctx, { error: 'الملف المطلوب غير موجود.' }, 404);
+      }
+      const isAttachment = url.searchParams.get('download') === '1';
+      const contentType =
+        obj.httpMetadata?.contentType ||
+        (decodedKey.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
+      const safeName = decodedKey.split('/').pop()?.replace(/[^a-zA-Z0-9._-]/g, '_') || 'document.pdf';
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Content-Disposition': `${isAttachment ? 'attachment' : 'inline'}; filename="${safeName}"`,
+          'Cache-Control': obj.httpMetadata?.cacheControl || 'public, max-age=3600',
+          ...(obj.size ? { 'Content-Length': String(obj.size) } : {}),
+        },
+      });
+    }
+
     if (method === 'GET' && path === '/api/books') {
       const booksRes = await safePublicWithFallback(
         [] as Array<{ id: string; data: Record<string, unknown>; createTime?: string; updateTime?: string }>,
-        () => getPublishedBooksCached(cfg)
+        () => getPublishedBooksCached(cfg, env)
       );
       const books = booksRes.value
         .map((d) => serializeBookDoc(d, false))
@@ -3397,13 +4321,40 @@ export async function handleApiRequest(
         safeId = cachedFileEntry.id;
       } else {
         let bookDoc: { id: string; data: Record<string, unknown> } | null = null;
-        try {
-          if (!isQuotaCooldownActive(cfg)) {
-            bookDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, { apiKey: cfg.apiKey });
+        let bookResolvedFromD1 = false;
+        let fallbackReason: Phase1ReadSource = env.DB ? 'firestore_fallback_empty' : 'firestore_no_db';
+        let fallbackDetail: string | undefined;
+
+        if (env.DB) {
+          try {
+            const d1Book = await getBookByIdD1(env.DB, id);
+            if (d1Book) {
+              bookDoc = d1BookToFirestoreShape(d1Book);
+              bookResolvedFromD1 = true;
+              recordPhase1Read('book_file', 'd1', 1);
+            } else {
+              const tableHasBooks = await hasAnyTableRowsD1(env.DB, 'books');
+              if (tableHasBooks) {
+                bookResolvedFromD1 = true;
+                recordPhase1Read('book_file', 'd1', 0, 'not_found_in_populated_d1');
+              }
+            }
+          } catch (err) {
+            fallbackReason = 'firestore_fallback_error';
+            fallbackDetail = err instanceof Error ? err.message : String(err);
           }
-        } catch (err) {
-          if (isExplicitQuotaError(err)) markQuotaExceeded(cfg);
-          if (!isQuotaOrTransientDbError(err)) throw err;
+        }
+
+        if (!bookResolvedFromD1) {
+          try {
+            if (!isQuotaCooldownActive(cfg)) {
+              bookDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, { apiKey: cfg.apiKey });
+              recordPhase1Read('book_file', fallbackReason, bookDoc ? 1 : 0, fallbackDetail);
+            }
+          } catch (err) {
+            if (isExplicitQuotaError(err)) markQuotaExceeded(cfg);
+            if (!isQuotaOrTransientDbError(err)) throw err;
+          }
         }
 
         if (!bookDoc || bookDoc.data.isPublished === false) {
@@ -3417,7 +4368,7 @@ export async function handleApiRequest(
             }
           } else {
             isAdminViewer = true;
-            if (!bookDoc && admin.idToken && !isQuotaCooldownActive(cfg)) {
+            if (!bookDoc && !bookResolvedFromD1 && admin.idToken && !isQuotaCooldownActive(cfg)) {
               try {
                 bookDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, { idToken: admin.idToken });
               } catch (err) {
@@ -3474,8 +4425,12 @@ export async function handleApiRequest(
         });
       }
       if ((rawPdf.startsWith('https://') || rawPdf.startsWith('http://') || rawPdf.startsWith('/')) && rawPdf !== path) {
-        const resolvedUrl = rawPdf.startsWith('/') ? new URL(rawPdf, url.origin).toString() : rawPdf;
-        return Response.redirect(resolvedUrl, 302);
+        const isAttachment = url.searchParams.get('download') === '1';
+        const resolved = new URL(rawPdf.startsWith('/') ? rawPdf : rawPdf, url.origin);
+        if (isAttachment && rawPdf.startsWith('/api/media/') && !resolved.searchParams.has('download')) {
+          resolved.searchParams.set('download', '1');
+        }
+        return Response.redirect(resolved.toString(), 302);
       }
       return jsonResponse(ctx, { error: 'رابط الملف غير صالح.' }, 404);
     }
@@ -3778,41 +4733,151 @@ ${
 
       const ai = getSharedGenAiClient(apiKey);
 
-      const extractErrorInfo = (err: unknown): { status: number; isQuota: boolean; isUnavailable: boolean; isAuth: boolean } => {
-        const anyErr = err as { status?: number; code?: number; message?: string } | null;
-        const rawMsg = (anyErr?.message || (err instanceof Error ? err.message : String(err || ''))).toUpperCase();
-        const status = Number(anyErr?.status || anyErr?.code || 0);
-        const isQuota = status === 429 || rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('QUOTA');
-        const isUnavailable = status === 503 || status === 502 || rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('HIGH DEMAND') || rawMsg.includes('OVERLOADED');
-        const isAuth = status === 400 || status === 401 || status === 403 || rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED');
-        return { status, isQuota, isUnavailable, isAuth };
+      const extractErrorInfo = (
+        err: unknown
+      ): {
+        status: number;
+        category: 'quota' | 'rate_limit' | 'auth' | 'bad_request' | 'not_found' | 'unavailable' | 'timeout' | 'empty' | 'internal';
+        retryable: boolean;
+        detail: string;
+      } => {
+        const anyErr = err as { status?: number; code?: number | string; message?: string; name?: string } | null;
+        const rawOriginal = anyErr?.message || (err instanceof Error ? err.message : String(err || ''));
+        const rawMsg = rawOriginal.toUpperCase();
+        const parsedStatus = Number(anyErr?.status || 0);
+        const numericCode = typeof anyErr?.code === 'number' ? anyErr.code : 0;
+        const status = parsedStatus || numericCode || 0;
+
+        if (rawMsg.includes('EMPTY_RESPONSE') || rawMsg.includes('EMPTY_STREAM_RESPONSE')) {
+          return { status: 503, category: 'empty', retryable: true, detail: rawOriginal };
+        }
+        if (
+          anyErr?.name === 'AbortError' ||
+          status === 408 ||
+          status === 504 ||
+          rawMsg.includes('TIMEOUT') ||
+          rawMsg.includes('TIMED OUT') ||
+          rawMsg.includes('DEADLINE_EXCEEDED')
+        ) {
+          return { status: status || 504, category: 'timeout', retryable: true, detail: rawOriginal };
+        }
+        if (
+          status === 401 ||
+          status === 403 ||
+          rawMsg.includes('API_KEY_INVALID') ||
+          rawMsg.includes('API KEY NOT VALID') ||
+          rawMsg.includes('PERMISSION_DENIED') ||
+          rawMsg.includes('UNAUTHENTICATED')
+        ) {
+          return { status: status === 401 || status === 403 ? status : 401, category: 'auth', retryable: false, detail: rawOriginal };
+        }
+        if (status === 404 || rawMsg.includes('NOT_FOUND') || rawMsg.includes('MODEL_NOT_FOUND')) {
+          return { status: 404, category: 'not_found', retryable: false, detail: rawOriginal };
+        }
+        if (status === 400 || rawMsg.includes('INVALID_ARGUMENT') || rawMsg.includes('BAD REQUEST')) {
+          return { status: 400, category: 'bad_request', retryable: false, detail: rawOriginal };
+        }
+        if (status === 429 || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('QUOTA') || rawMsg.includes('TOO MANY REQUESTS')) {
+          const isDailyQuota = /QUOTA|RESOURCE_EXHAUSTED|EXCEEDED YOUR CURRENT QUOTA|BILLING/i.test(rawOriginal);
+          return {
+            status: 429,
+            category: isDailyQuota ? 'quota' : 'rate_limit',
+            retryable: false,
+            detail: rawOriginal,
+          };
+        }
+        if (
+          status === 502 ||
+          status === 503 ||
+          rawMsg.includes('UNAVAILABLE') ||
+          rawMsg.includes('HIGH DEMAND') ||
+          rawMsg.includes('OVERLOADED')
+        ) {
+          return { status: status === 502 ? 502 : 503, category: 'unavailable', retryable: true, detail: rawOriginal };
+        }
+        if (status >= 500 || rawMsg.includes('INTERNAL')) {
+          return { status: status >= 500 ? status : 500, category: 'internal', retryable: true, detail: rawOriginal };
+        }
+        return { status: status || 502, category: 'unavailable', retryable: true, detail: rawOriginal };
       };
 
       const buildTutorUserError = (err: unknown): { status: number; code: string; error: string; reply: string } => {
         const info = extractErrorInfo(err);
-        if (info.isQuota) {
-          return {
-            status: 429,
-            code: 'QUOTA_EXHAUSTED',
-            error: 'تم الوصول للحد الأقصى المؤقت لطلبات المدرس الذكي.',
-            reply: 'عذراً، وصلت خدمة المدرس الذكي إدريس للحد الأقصى المؤقت للطلبات الآن. يمكنك متابعة تصفح المكتبة والحلول بحرية والمحاولة مجدداً بعد قليل.',
-          };
+        console.error('[Idris Tutor Upstream Failure]', {
+          status: info.status,
+          category: info.category,
+          detail: info.detail.slice(0, 240),
+        });
+
+        switch (info.category) {
+          case 'auth':
+            return {
+              status: info.status,
+              code: 'TUTOR_AUTH_ERROR',
+              error: 'مفتاح خدمة المدرس الذكي غير صالح أو يفتقد الصلاحيات.',
+              reply: 'تعذر تشغيل المدرس الذكي إدريس بسبب مشكلة في صلاحيات أو مفتاح الخدمة على الخادم. يرجى إبلاغ الإدارة.',
+            };
+          case 'bad_request':
+            return {
+              status: 400,
+              code: 'TUTOR_BAD_REQUEST',
+              error: 'صيغة الرسالة أو السياق المرسل غير صالحة.',
+              reply: 'تعذر فهم صيغة السؤال أو السياق المرسل. جرّب صياغة السؤال بشكل أوضح وأعد الإرسال.',
+            };
+          case 'not_found':
+            return {
+              status: 502,
+              code: 'TUTOR_MODEL_UNAVAILABLE',
+              error: 'نموذج الذكاء الاصطناعي المطلوب غير متوفر حالياً.',
+              reply: 'نموذج المدرس الذكي غير متاح مؤقتاً لدى المزود. يرجى المحاولة بعد قليل.',
+            };
+          case 'quota':
+            return {
+              status: 429,
+              code: 'QUOTA_EXHAUSTED',
+              error: 'تم بلوغ الحد اليومي المؤقت لطلبات المدرس الذكي.',
+              reply: 'تم بلوغ الحد المؤقت لطلبات الذكاء الاصطناعي حالياً. يمكنك متابعة تصفح المكتبة والحلول والمحاولة لاحقاً.',
+            };
+          case 'rate_limit':
+            return {
+              status: 429,
+              code: 'RATE_LIMITED',
+              error: 'تم إرسال عدة طلبات متتالية بسرعة. انتظر قليلاً ثم أعد المحاولة.',
+              reply: 'تم إرسال طلبات متتالية بسرعة كبيرة. انتظر بضع ثوانٍ ثم أعد إرسال سؤالك.',
+            };
+          case 'timeout':
+            return {
+              status: 504,
+              code: 'TUTOR_TIMEOUT',
+              error: 'انتهت مهلة انتظار الرد من المدرس الذكي.',
+              reply: 'استغرق الرد وقتاً أطول من المعتاد وانقطعت المهلة. اضغط على «إعادة المحاولة» أو اختصر سؤالك.',
+            };
+          case 'empty':
+            return {
+              status: 502,
+              code: 'EMPTY_RESPONSE',
+              error: 'لم يُرجع مزود الذكاء الاصطناعي نصاً للرد.',
+              reply: 'لم يكتمل توليد الإجابة من المزود هذه المرة. اضغط على «إعادة المحاولة» لإعادة توليد الرد.',
+            };
+          case 'internal':
+            return {
+              status: 500,
+              code: 'TUTOR_INTERNAL_ERROR',
+              error: 'حدث خطأ داخلي مؤقت لدى مزود الذكاء الاصطناعي.',
+              reply: 'حدث خطأ مؤقت في خادم الذكاء الاصطناعي أثناء معالجة السؤال. أعد المحاولة بعد لحظات.',
+            };
+          default:
+            return {
+              status: info.status === 502 ? 502 : 503,
+              code: 'AI_BUSY',
+              error: 'خدمة المدرس الذكي غير متاحة مؤقتاً أو تشهد ضغطاً حالياً.',
+              reply: 'تشهد خدمة المدرس الذكي إدريس ضغطاً أو انقطاعاً مؤقتاً الآن. انتظر ثوانٍ قليلة ثم أعد المحاولة.',
+            };
         }
-        if (info.isUnavailable) {
-          return {
-            status: 503,
-            code: 'AI_BUSY',
-            error: 'المدرس الذكي يشهد ضغطاً مؤقتاً حالياً.',
-            reply: 'يشهد المدرس الذكي إدريس ضغطاً كبيراً في هذه اللحظة. انتظر ثوانٍ قليلة ثم أعد إرسال سؤالك، ويمكنك استخدام المكتبة كالمعتاد.',
-          };
-        }
-        return {
-          status: 503,
-          code: 'TUTOR_UNAVAILABLE',
-          error: 'تعذر الحصول على رد من المدرس الذكي حالياً.',
-          reply: 'عذراً، تعذر الاتصال بالمدرس الذكي إدريس في هذه اللحظة. تأكد من اتصالك بالإنترنت وحاول مرة أخرى.',
-        };
       };
+
+      const PRIMARY_TUTOR_MODEL = 'gemini-4-hydrogen';
+      const FALLBACK_TUTOR_MODEL = 'gemini-3.5-flash-lite';
 
       if (wantsStream) {
         const encoder = new TextEncoder();
@@ -3851,7 +4916,7 @@ ${
 
             const streamModel = async (
               model: string,
-              thinkingLevel: ThinkingLevel
+              thinkingLevel?: ThinkingLevel
             ): Promise<{ emittedChars: number; modelUsed: string }> => {
               let emittedChars = 0;
               const responseStream = await ai.models.generateContentStream({
@@ -3860,7 +4925,7 @@ ${
                 config: {
                   systemInstruction,
                   maxOutputTokens: 1200,
-                  thinkingConfig: { thinkingLevel },
+                  ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
                   ...(request.signal ? { abortSignal: request.signal } : {}),
                 },
               });
@@ -3887,7 +4952,7 @@ ${
             try {
               let result: { emittedChars: number; modelUsed: string } | null = null;
               try {
-                result = await streamModel('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL);
+                result = await streamModel(PRIMARY_TUTOR_MODEL, ThinkingLevel.LOW);
                 if (result.emittedChars === 0 && !request.signal?.aborted && !closed) {
                   throw Object.assign(new Error('EMPTY_STREAM_RESPONSE'), { status: 503 });
                 }
@@ -3897,7 +4962,8 @@ ${
                   return;
                 }
                 const info1 = extractErrorInfo(err1);
-                if (hasEmittedAnyDelta || info1.isQuota || info1.isAuth) {
+                const canFallbackModel = !hasEmittedAnyDelta && (info1.retryable || info1.category === 'not_found');
+                if (!canFallbackModel) {
                   throw err1;
                 }
                 await new Promise((r) => setTimeout(r, 250));
@@ -3906,7 +4972,7 @@ ${
                   return;
                 }
                 try {
-                  result = await streamModel('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL);
+                  result = await streamModel(FALLBACK_TUTOR_MODEL, ThinkingLevel.MINIMAL);
                   if (result.emittedChars === 0 && !request.signal?.aborted && !closed) {
                     throw Object.assign(new Error('EMPTY_STREAM_RESPONSE'), { status: 503 });
                   }
@@ -3916,16 +4982,17 @@ ${
                     return;
                   }
                   const info2 = extractErrorInfo(err2);
-                  if (hasEmittedAnyDelta || info2.isQuota || info2.isAuth) {
+                  if (hasEmittedAnyDelta || !info2.retryable) {
                     throw err2;
                   }
-                  if (info2.isUnavailable) {
-                    result = await streamModel('gemini-4-hydrogen', ThinkingLevel.LOW);
-                    if (result.emittedChars === 0 && !request.signal?.aborted && !closed) {
-                      throw Object.assign(new Error('EMPTY_STREAM_RESPONSE'), { status: 503 });
-                    }
-                  } else {
-                    throw err2;
+                  await new Promise((r) => setTimeout(r, 350));
+                  if (closed || request.signal?.aborted) {
+                    safeClose();
+                    return;
+                  }
+                  result = await streamModel(PRIMARY_TUTOR_MODEL);
+                  if (result.emittedChars === 0 && !request.signal?.aborted && !closed) {
+                    throw Object.assign(new Error('EMPTY_STREAM_RESPONSE'), { status: 503 });
                   }
                 }
               }
@@ -3967,14 +5034,14 @@ ${
       }
 
       try {
-        const callModel = async (model: string, thinkingLow = false): Promise<string> => {
+        const callModel = async (model: string, thinkingLevel?: ThinkingLevel): Promise<string> => {
           const response = await ai.models.generateContent({
             model,
             contents: sanitizedHistory,
             config: {
               systemInstruction,
               maxOutputTokens: 1200,
-              ...(thinkingLow ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+              ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
             },
           });
           const text = (response.text || '').trim();
@@ -3985,32 +5052,31 @@ ${
         };
 
         let reply = '';
+        let modelUsed = PRIMARY_TUTOR_MODEL;
         let lastErr: unknown = null;
 
         try {
-          reply = await callModel('gemini-3.1-flash-lite', false);
+          reply = await callModel(PRIMARY_TUTOR_MODEL, ThinkingLevel.LOW);
         } catch (err1) {
           lastErr = err1;
           const info1 = extractErrorInfo(err1);
-          if (info1.isQuota || info1.isAuth) {
+          if (!info1.retryable && info1.category !== 'not_found') {
             throw err1;
           }
-          await new Promise((r) => setTimeout(r, 450));
+          await new Promise((r) => setTimeout(r, 350));
           try {
-            reply = await callModel('gemini-3.1-flash-lite', false);
+            modelUsed = FALLBACK_TUTOR_MODEL;
+            reply = await callModel(FALLBACK_TUTOR_MODEL, ThinkingLevel.MINIMAL);
             lastErr = null;
           } catch (err2) {
             lastErr = err2;
             const info2 = extractErrorInfo(err2);
-            if (info2.isQuota || info2.isAuth) {
+            if (!info2.retryable) {
               throw err2;
             }
-            if (info2.isUnavailable) {
-              reply = await callModel('gemini-4-hydrogen', true);
-              lastErr = null;
-            } else {
-              throw err2;
-            }
+            modelUsed = PRIMARY_TUTOR_MODEL;
+            reply = await callModel(PRIMARY_TUTOR_MODEL);
+            lastErr = null;
           }
         }
 
@@ -4018,7 +5084,7 @@ ${
           throw lastErr;
         }
 
-        return jsonResponse(ctx, { ok: true, reply });
+        return jsonResponse(ctx, { ok: true, reply, modelUsed });
       } catch (err) {
         tutorDuplicateCooldown.delete(dupKey);
         const payload = buildTutorUserError(err);
@@ -4026,6 +5092,7 @@ ${
           ctx,
           {
             ok: false,
+            code: payload.code,
             error: payload.error,
             reply: payload.reply,
           },
@@ -4061,6 +5128,7 @@ ${
           chapterNum: typeof body.chapterNum === 'number' ? body.chapterNum : null,
           query: typeof body.query === 'string' ? body.query : null,
           resultsCount: typeof body.resultsCount === 'number' ? body.resultsCount : null,
+          durationMs: typeof body.durationMs === 'number' ? body.durationMs : null,
           eventId: typeof body.eventId === 'string' ? body.eventId : null,
         });
         if (res.buffered) {
@@ -4925,7 +5993,7 @@ ${
       const [siteCfgRes, pollDocsRes] = await Promise.all([
         safePublicWithFallback(mergeSiteConfig(null, env), () => getSiteConfigCached(cfg, env)),
         safePublicWithFallback([] as Array<{ id: string; data: Record<string, unknown>; createTime?: string }>, () =>
-          getPollsCached(cfg)
+          getPollsCached(cfg, env)
         ),
       ]);
       const siteCfg = siteCfgRes.value;
@@ -4965,14 +6033,28 @@ ${
       }
 
       let userChoice: string | null = null;
+      const pollsFromD1 = pollsReadSourceByScope.get(dbScopeKey(cfg)) === 'd1' && Boolean(env.DB);
       if (currentUser && idToken) {
-        const voteDoc = await getDoc<{ choice?: string }>(
-          cfg,
-          `polls/${targetDoc.id}/votes/${currentUser.id}`,
-          { idToken }
-        ).catch(() => null);
-        if (voteDoc?.data.choice) {
-          userChoice = String(voteDoc.data.choice);
+        if (pollsFromD1 && env.DB) {
+          const choice = await getUserPollVoteD1(env.DB, targetDoc.id, currentUser.id).catch(() => null);
+          recordPhase1Read('poll_vote', 'd1', choice ? 1 : 0);
+          if (choice) {
+            userChoice = choice;
+          }
+        } else {
+          const voteDoc = await getDoc<{ choice?: string }>(
+            cfg,
+            `polls/${targetDoc.id}/votes/${currentUser.id}`,
+            { idToken }
+          ).catch(() => null);
+          recordPhase1Read(
+            'poll_vote',
+            env.DB ? 'firestore_fallback_empty' : 'firestore_no_db',
+            voteDoc?.data.choice ? 1 : 0
+          );
+          if (voteDoc?.data.choice) {
+            userChoice = String(voteDoc.data.choice);
+          }
         }
       }
 
@@ -5526,7 +6608,10 @@ ${
             path === '/api/admin/polls' ||
             path === '/api/admin/news' ||
             path === '/api/admin/books')) ||
-        (method === 'POST' && (path === '/api/admin/verify-secret' || path === '/api/admin/mode-switch')) ||
+        (method === 'POST' &&
+          (path === '/api/admin/verify-secret' ||
+            path === '/api/admin/mode-switch' ||
+            path === '/api/admin/books/upload-pdf')) ||
         (method === 'PUT' && path === '/api/admin/settings');
 
       if (!admin.idToken && !canReadWithoutFirebaseToken) {
@@ -5710,16 +6795,67 @@ ${
             ? safeExtra(col, () => listCollection<T>(cfg, col, { idToken: admin.idToken! }, opts), [])
             : Promise.resolve([]);
 
-        const [shared, reportDocs, pushDocs, notifLogDocs, backupDocs, migrationDocs, liveBuffers] =
-          await Promise.all([
-            loadAdminSharedDataset(forceRefresh),
-            safeExtraListIfAdmin<Record<string, unknown>>('question_reports', { pageSize: 200, maxDocs: 400 }),
-            safeExtraListIfAdmin<Record<string, unknown>>('push_subscriptions', { pageSize: 300, maxDocs: 1000 }),
-            safeExtraListIfAdmin<Record<string, unknown>>('notification_logs', { pageSize: 50, maxDocs: 50 }),
-            safeExtraListIfAdmin<Record<string, unknown>>('system_backups', { pageSize: 25, maxDocs: 25 }),
-            safeExtraListIfAdmin<Record<string, unknown>>('system_migrations', { pageSize: 20, maxDocs: 20 }),
-            loadAllDailyAnalyticsBuffers(cfg, env),
-          ]);
+        const loadAnalyticsBooksDocs = async (): Promise<Array<{ id: string; data: Record<string, unknown> }>> => {
+          if (env.DB) {
+            try {
+              const hasRows = await hasAnyTableRowsD1(env.DB, 'books');
+              if (hasRows) {
+                const rows = await listBooksD1(env.DB, false);
+                return rows.map((b) => d1BookToFirestoreShape(b));
+              }
+            } catch {
+              // ignore D1 error
+            }
+          }
+          if (!admin.idToken || isQuotaCooldownActive(cfg)) return [];
+          try {
+            return await listCollection<Record<string, unknown>>(cfg, 'books', authObj, { pageSize: 100, maxDocs: 100 });
+          } catch {
+            return [];
+          }
+        };
+
+        const loadAnalyticsNewsDocs = async (): Promise<Array<{ id: string; data: Record<string, unknown> }>> => {
+          if (env.DB) {
+            try {
+              const hasRows = await hasAnyTableRowsD1(env.DB, 'news');
+              if (hasRows) {
+                const rows = await listNewsD1(env.DB, false);
+                return rows.map((n) => d1NewsToFirestoreShape(n));
+              }
+            } catch {
+              // ignore D1 error
+            }
+          }
+          if (!admin.idToken || isQuotaCooldownActive(cfg)) return [];
+          try {
+            return await listCollection<Record<string, unknown>>(cfg, 'news', authObj, { pageSize: 100, maxDocs: 100 });
+          } catch {
+            return [];
+          }
+        };
+
+        const [
+          shared,
+          reportDocs,
+          pushDocs,
+          notifLogDocs,
+          backupDocs,
+          migrationDocs,
+          liveBuffers,
+          bookDocs,
+          newsDocs,
+        ] = await Promise.all([
+          loadAdminSharedDataset(forceRefresh),
+          safeExtraListIfAdmin<Record<string, unknown>>('question_reports', { pageSize: 200, maxDocs: 400 }),
+          safeExtraListIfAdmin<Record<string, unknown>>('push_subscriptions', { pageSize: 300, maxDocs: 1000 }),
+          safeExtraListIfAdmin<Record<string, unknown>>('notification_logs', { pageSize: 50, maxDocs: 50 }),
+          safeExtraListIfAdmin<Record<string, unknown>>('system_backups', { pageSize: 25, maxDocs: 25 }),
+          safeExtraListIfAdmin<Record<string, unknown>>('system_migrations', { pageSize: 20, maxDocs: 20 }),
+          loadAllDailyAnalyticsBuffers(cfg, env),
+          loadAnalyticsBooksDocs(),
+          loadAnalyticsNewsDocs(),
+        ]);
 
         const failedCols = [...shared.failedCols, ...extraFailedCols];
         const {
@@ -5939,6 +7075,10 @@ ${
           toolRuns: toolRunDocs,
           comments: commentDocs,
           polls: pollDocs,
+          books: bookDocs,
+          news: newsDocs,
+          pushSubscriptions: pushDocs,
+          notificationLogs: notifLogDocs,
           toolLikesCount,
         });
 
@@ -6042,7 +7182,7 @@ ${
             value: payload,
             expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
           });
-          adminReadCache.set(`${scopeKey}:analytics:7d::`, {
+          adminReadCache.set(`${scopeKey}:analytics:7d:::`, {
             value: {
               ...analytics,
               dbStatus: 'ok' as DbStatusState,
@@ -6061,9 +7201,10 @@ ${
         const range = url.searchParams.get('range') || '7d';
         const fromParam = url.searchParams.get('from');
         const toParam = url.searchParams.get('to');
+        const activityType = (url.searchParams.get('activityType') || '').trim() || null;
         const forceRefresh = url.searchParams.get('refresh') === '1';
-        const analyticsCacheKey = `${scopeKey}:${range}:${fromParam || ''}:${toParam || ''}`;
-        const adminAnalyticsMemKey = `${scopeKey}:analytics:${range}:${fromParam || ''}:${toParam || ''}`;
+        const analyticsCacheKey = `${scopeKey}:${range}:${fromParam || ''}:${toParam || ''}:${activityType || ''}`;
+        const adminAnalyticsMemKey = `${scopeKey}:analytics:${range}:${fromParam || ''}:${toParam || ''}:${activityType || ''}`;
 
         if (admin.idToken && (!isMockedFetchActive() || allowAdminCacheInMock) && !forceRefresh) {
           const hit = adminReadCache.get(adminAnalyticsMemKey);
@@ -6078,6 +7219,7 @@ ${
               range,
               fromParam,
               toParam,
+              activityType,
               trackingStartedAt: '2026-01-01T00:00:00.000Z',
               events: [],
               dailyDocs: [],
@@ -6087,6 +7229,10 @@ ${
               toolRuns: [],
               comments: [],
               polls: [],
+              books: [],
+              news: [],
+              pushSubscriptions: [],
+              notificationLogs: [],
               toolLikesCount: 0,
             }),
             dbStatus: 'auth_required',
@@ -6096,9 +7242,56 @@ ${
           });
         }
 
-        const [shared, liveBuffers] = await Promise.all([
+        const loadBooksSafe = async () => {
+          if (env.DB) {
+            try {
+              const hasRows = await hasAnyTableRowsD1(env.DB, 'books');
+              if (hasRows) {
+                const rows = await listBooksD1(env.DB, false);
+                return rows.map((b) => d1BookToFirestoreShape(b));
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (isQuotaCooldownActive(cfg)) return [];
+          return listCollection<Record<string, unknown>>(cfg, 'books', authObj, { pageSize: 100, maxDocs: 100 }).catch(
+            () => [] as Array<{ id: string; data: Record<string, unknown> }>
+          );
+        };
+        const loadNewsSafe = async () => {
+          if (env.DB) {
+            try {
+              const hasRows = await hasAnyTableRowsD1(env.DB, 'news');
+              if (hasRows) {
+                const rows = await listNewsD1(env.DB, false);
+                return rows.map((n) => d1NewsToFirestoreShape(n));
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (isQuotaCooldownActive(cfg)) return [];
+          return listCollection<Record<string, unknown>>(cfg, 'news', authObj, { pageSize: 100, maxDocs: 100 }).catch(
+            () => [] as Array<{ id: string; data: Record<string, unknown> }>
+          );
+        };
+
+        const [shared, liveBuffers, booksDocs, newsDocs, pushDocs, notifLogDocs] = await Promise.all([
           loadAdminSharedDataset(forceRefresh),
           loadAllDailyAnalyticsBuffers(cfg, env),
+          loadBooksSafe(),
+          loadNewsSafe(),
+          isQuotaCooldownActive(cfg)
+            ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>)
+            : listCollection<Record<string, unknown>>(cfg, 'push_subscriptions', { idToken: admin.idToken! }, { pageSize: 300, maxDocs: 1000 }).catch(
+                () => [] as Array<{ id: string; data: Record<string, unknown> }>
+              ),
+          isQuotaCooldownActive(cfg)
+            ? Promise.resolve([] as Array<{ id: string; data: Record<string, unknown> }>)
+            : listCollection<Record<string, unknown>>(cfg, 'notification_logs', { idToken: admin.idToken! }, { pageSize: 50, maxDocs: 50 }).catch(
+                () => [] as Array<{ id: string; data: Record<string, unknown> }>
+              ),
         ]);
         const {
           siteCfg,
@@ -6129,6 +7322,7 @@ ${
               range,
               fromParam,
               toParam,
+              activityType,
               trackingStartedAt: siteCfg.trackingStartedAt,
               events: eventDocs,
               dailyDocs,
@@ -6139,6 +7333,10 @@ ${
               toolRuns: trDocs,
               comments: cmtDocs,
               polls: pollDocs,
+              books: booksDocs,
+              news: newsDocs,
+              pushSubscriptions: pushDocs,
+              notificationLogs: notifLogDocs,
               toolLikesCount,
             }),
             dbStatus,
@@ -6152,6 +7350,7 @@ ${
             range,
             fromParam,
             toParam,
+            activityType,
             trackingStartedAt: siteCfg.trackingStartedAt,
             events: eventDocs,
             dailyDocs,
@@ -6162,6 +7361,10 @@ ${
             toolRuns: trDocs,
             comments: cmtDocs,
             polls: pollDocs,
+            books: booksDocs,
+            news: newsDocs,
+            pushSubscriptions: pushDocs,
+            notificationLogs: notifLogDocs,
             toolLikesCount,
           }),
           dbStatus: 'ok' as DbStatusState,
@@ -6416,7 +7619,7 @@ ${
         const targetDoc = await getDoc<Record<string, unknown>>(cfg, `users/${targetUid}`, authObj);
         if (!targetDoc) return jsonResponse(ctx, { error: 'المستخدم غير موجود.' }, 404);
 
-        const [actDocs, commentDocs, orderDocs, pollDocs] = await Promise.all([
+        const [actDocs, commentDocs, orderDocs, pollDocs, bufferedActs] = await Promise.all([
           listCollection<Record<string, unknown>>(cfg, `users/${targetUid}/activities`, authObj, { pageSize: 100, maxDocs: 200 }),
           runQuery<Record<string, unknown>>(
             cfg,
@@ -6431,6 +7634,7 @@ ${
             authObj
           ),
           getPollsCached(cfg).catch(() => [] as Array<{ id: string; data: Record<string, unknown> }>),
+          readUserBufferedActivities(cfg, env, targetUid),
         ]);
 
         const reviews = commentDocs.map((c) => ({
@@ -6465,20 +7669,48 @@ ${
           }
         }
 
-        const activities = actDocs
-          .map((a) => ({
+        const mergedActivities = [
+          ...actDocs.map((a) => ({
             id: a.id,
             eventType: String(a.data.eventType || 'activity'),
             path: typeof a.data.path === 'string' ? a.data.path : null,
-            grade: null,
-            section: null,
-            chapterNum: null,
+            grade: null as string | null,
+            section: null as string | null,
+            chapterNum: null as number | null,
             query: typeof a.data.label === 'string' ? a.data.label : null,
-            resultsCount: null,
+            resultsCount: null as number | null,
             metaJson: typeof a.data.detail === 'string' && a.data.detail ? JSON.stringify({ detail: a.data.detail }) : null,
             createdAt: normalizeIsoTimestamp(a.data.createdAt),
-          }))
-          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+          })),
+          ...bufferedActs.map((b) => ({
+            id: b.id,
+            eventType: b.eventType,
+            path: b.path,
+            grade: b.grade,
+            section: b.section,
+            chapterNum: b.chapterNum,
+            query: b.query,
+            resultsCount: null as number | null,
+            metaJson: b.durationMs ? JSON.stringify({ durationMs: b.durationMs }) : null,
+            createdAt: normalizeIsoTimestamp(b.createdAt),
+          })),
+        ].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+        const toolsUsed = Array.from(
+          new Set(
+            mergedActivities
+              .filter((a) => a.eventType === 'student_tool_use' && a.query)
+              .map((a) => String(a.query))
+          )
+        );
+        const recentLessons = mergedActivities
+          .filter((a) => a.eventType === 'level_view' || a.eventType === 'question_open')
+          .slice(0, 10);
+        const idrisActivityCount = mergedActivities.filter((a) => a.eventType === 'idris_chat').length;
+        const sessionCount = mergedActivities.filter((a) => a.eventType === 'session_start' || a.eventType === 'user_login').length;
+        const lastSeenAt =
+          mergedActivities[0]?.createdAt ||
+          (typeof targetDoc.data.updatedAt === 'string' ? targetDoc.data.updatedAt : null);
 
         return jsonResponse(ctx, {
           user: {
@@ -6491,17 +7723,24 @@ ${
             role: (targetDoc.data.role === 'admin' ? 'admin' : 'user') as 'user' | 'admin',
             status: (targetDoc.data.status === 'suspended' ? 'suspended' : 'active') as 'active' | 'suspended',
             suspendReason: typeof targetDoc.data.suspendReason === 'string' ? targetDoc.data.suspendReason : null,
-            lastActiveAt: typeof targetDoc.data.updatedAt === 'string' ? targetDoc.data.updatedAt : null,
+            lastActiveAt: lastSeenAt,
             createdAt: normalizeIsoTimestamp(targetDoc.data.createdAt),
             reviewsCount: reviews.length,
             votesCount: votes.length,
             completedOrdersCount: orders.filter((o) => o.status === 'completed').length,
           },
+          summary: {
+            sessionCount,
+            idrisActivityCount,
+            toolsUsed,
+            recentLessonsCount: recentLessons.length,
+            lastSeenAt,
+          },
           reviews,
           votes,
           orders,
           toolRuns: [],
-          activities,
+          activities: mergedActivities.slice(0, 80),
         });
       }
 
@@ -6768,8 +8007,22 @@ ${
         return jsonResponse(ctx, { ok: true, importedCount });
       }
 
+      const rejectIfCompetitionAdminCommercial = async (): Promise<Response | null> => {
+        const siteCfg = await getSiteConfigCached(cfg, env).catch(() => mergeSiteConfig(null, env));
+        if (siteCfg.competitionMode) {
+          return jsonResponse(
+            ctx,
+            { error: 'الوضع الحالي (وضع المسابقة) يمنع الوصول إلى الأدوات والأسعار والطلبات التجارية.' },
+            403
+          );
+        }
+        return null;
+      };
+
       // ---------- ADMIN TOOL & AD IMAGE ----------
       if (method === 'GET' && path === '/api/admin/tool') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const [cfgDoc, runDocs] = await Promise.all([
           getDoc<Record<string, unknown>>(cfg, 'site_config/public', authObj),
           admin.idToken
@@ -6813,6 +8066,8 @@ ${
 
       const svcMatch = path.match(/^\/api\/admin\/tool\/services\/([a-zA-Z0-9_-]+)$/);
       if (svcMatch && method === 'PATCH') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const key = svcMatch[1];
         const cfgDoc = await getDoc<Record<string, unknown>>(cfg, 'site_config/public', authObj);
         const siteCfg = mergeSiteConfig(cfgDoc?.data || null, env);
@@ -6844,6 +8099,8 @@ ${
       }
 
       if (method === 'PUT' && path === '/api/admin/tool/videos') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const cfgDoc = await getDoc<Record<string, unknown>>(cfg, 'site_config/public', authObj);
         const siteCfg = mergeSiteConfig(cfgDoc?.data || null, env);
         const body = await readJsonBody(request);
@@ -6869,6 +8126,8 @@ ${
       }
 
       if (method === 'POST' && path === '/api/admin/ad-image') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const body = await readJsonBody(request);
         const imageDataUrl = typeof body.imageDataUrl === 'string' ? body.imageDataUrl.trim() : '';
         if (!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(imageDataUrl)) {
@@ -6892,6 +8151,25 @@ ${
             return jsonResponse(ctx, hit.value);
           }
         }
+        if (env.DB) {
+          try {
+            const hasRows = await hasAnyTableRowsD1(env.DB, 'news');
+            if (hasRows) {
+              const d1News = await listNewsD1(env.DB, false);
+              const news = d1News.map((n) => serializeNewsDoc(d1NewsToFirestoreShape(n)));
+              if (canUseCache) {
+                lastKnownAdminNewsMap.set(scopeKey, news);
+                adminReadCache.set(newsCacheKey, {
+                  value: { news, dbStatus: 'ok' as DbStatusState, staleSnapshot: false },
+                  expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
+                });
+              }
+              return jsonResponse(ctx, { news, dbStatus: 'ok' as DbStatusState, staleSnapshot: false });
+            }
+          } catch {
+            // Fall through to Firestore
+          }
+        }
         const prevNews = canUseCache ? lastKnownAdminNewsMap.get(scopeKey) || [] : [];
         if (isQuotaCooldownActive(cfg)) {
           return jsonResponse(ctx, {
@@ -6909,7 +8187,7 @@ ${
           });
           const news = docs
             .map((d) => serializeNewsDoc(d))
-            .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+            .sort((a, b) => a.sortOrder - b.sortOrder || Date.parse(b.createdAt) - Date.parse(a.createdAt));
           if (canUseCache) {
             clearQuotaCooldown(cfg);
             lastKnownAdminNewsMap.set(scopeKey, news);
@@ -6918,7 +8196,7 @@ ${
               value: payload,
               expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
             });
-            const activeDocs = docs.filter((d) => d.data.isActive !== false);
+            const activeDocs = docs.filter((d) => !d.data.isDraft && d.data.isActive !== false);
             if (activeDocs.length > 0) warmPublicReadCache(cfg, 'news', activeDocs);
           }
           return jsonResponse(ctx, { news, dbStatus: 'ok' as DbStatusState, staleSnapshot: false });
@@ -6955,6 +8233,7 @@ ${
         }
 
         const id = generateId('news');
+        const nowIso = new Date().toISOString();
         const docData: Record<string, unknown> = {
           id,
           title: validated.title,
@@ -6963,19 +8242,50 @@ ${
           size: validated.size,
           isUrgent: validated.isUrgent,
           displaySeconds: validated.displaySeconds,
-          isActive: validated.isActive,
+          isActive: validated.isDraft ? false : validated.isActive,
+          isDraft: validated.isDraft,
+          showInTicker: validated.showInTicker,
+          sortOrder: validated.sortOrder,
         };
         if (validated.startsAt) docData.startsAt = validated.startsAt;
         if (validated.endsAt) docData.endsAt = validated.endsAt;
+        if (validated.publishedAt) docData.publishedAt = validated.publishedAt;
 
         await createDoc(cfg, 'news', id, docData, ['createdAt', 'updatedAt'], authObj);
+        if (env.DB) {
+          try {
+            await upsertNewsD1(env.DB, {
+              id,
+              title: validated.title,
+              content: validated.content,
+              color: validated.color,
+              size: validated.size,
+              isUrgent: validated.isUrgent,
+              displaySeconds: validated.displaySeconds,
+              startsAt: validated.startsAt,
+              endsAt: validated.endsAt,
+              publishedAt: validated.publishedAt,
+              isActive: validated.isDraft ? false : validated.isActive,
+              isDraft: validated.isDraft,
+              showInTicker: validated.showInTicker,
+              sortOrder: validated.sortOrder,
+              createdBy: admin.username,
+              updatedBy: admin.username,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          } catch {
+            // Non-blocking D1 sync
+          }
+        }
         clearPublicReadCache('news');
         await logAdminAudit(cfg, admin.idToken, admin.username, 'create_news', 'news', id, {
           isUrgent: validated.isUrgent,
           isActive: validated.isActive,
+          isDraft: validated.isDraft,
+          showInTicker: validated.showInTicker,
         }).catch(() => {});
 
-        const nowIso = new Date().toISOString();
         return jsonResponse(
           ctx,
           {
@@ -6994,7 +8304,13 @@ ${
       const newsItemMatch = path.match(/^\/api\/admin\/news\/([a-zA-Z0-9_-]+)$/);
       if (newsItemMatch && method === 'PATCH') {
         const id = newsItemMatch[1];
-        const existingDoc = await getDoc<Record<string, unknown>>(cfg, `news/${id}`, authObj);
+        let existingDoc = await getDoc<Record<string, unknown>>(cfg, `news/${id}`, authObj).catch(() => null);
+        if (!existingDoc && env.DB) {
+          const d1Row = await getNewsByIdD1(env.DB, id).catch(() => null);
+          if (d1Row) {
+            existingDoc = d1NewsToFirestoreShape(d1Row);
+          }
+        }
         if (!existingDoc) return jsonResponse(ctx, { error: 'الخبر غير موجود.' }, 404);
 
         const body = await readJsonBody(request);
@@ -7008,7 +8324,17 @@ ${
             body.displaySeconds !== undefined ? body.displaySeconds : existingDoc.data.displaySeconds,
           startsAt: body.startsAt !== undefined ? body.startsAt : existingDoc.data.startsAt,
           endsAt: body.endsAt !== undefined ? body.endsAt : existingDoc.data.endsAt,
-          isActive: body.isActive !== undefined ? body.isActive : existingDoc.data.isActive,
+          publishedAt: body.publishedAt !== undefined ? body.publishedAt : existingDoc.data.publishedAt,
+          isDraft: body.isDraft !== undefined ? body.isDraft : existingDoc.data.isDraft,
+          isActive:
+            body.isDraft === true
+              ? false
+              : body.isActive !== undefined
+                ? body.isActive
+                : existingDoc.data.isActive,
+          showInTicker:
+            body.showInTicker !== undefined ? body.showInTicker : existingDoc.data.showInTicker,
+          sortOrder: body.sortOrder !== undefined ? body.sortOrder : existingDoc.data.sortOrder,
         };
 
         let validated;
@@ -7022,6 +8348,8 @@ ${
           );
         }
 
+        const createdAtIso = normalizeIsoTimestamp(existingDoc.data.createdAt || existingDoc.createTime || new Date().toISOString());
+        const nowIso = new Date().toISOString();
         const fullDoc: Record<string, unknown> = {
           id,
           title: validated.title,
@@ -7030,13 +8358,43 @@ ${
           size: validated.size,
           isUrgent: validated.isUrgent,
           displaySeconds: validated.displaySeconds,
-          isActive: validated.isActive,
-          createdAt: existingDoc.data.createdAt || existingDoc.createTime || new Date().toISOString(),
+          isActive: validated.isDraft ? false : validated.isActive,
+          isDraft: validated.isDraft,
+          showInTicker: validated.showInTicker,
+          sortOrder: validated.sortOrder,
+          createdAt: createdAtIso,
         };
         if (validated.startsAt) fullDoc.startsAt = validated.startsAt;
         if (validated.endsAt) fullDoc.endsAt = validated.endsAt;
+        if (validated.publishedAt) fullDoc.publishedAt = validated.publishedAt;
 
         await setDoc(cfg, `news/${id}`, fullDoc, ['updatedAt'], authObj);
+        if (env.DB) {
+          try {
+            await upsertNewsD1(env.DB, {
+              id,
+              title: validated.title,
+              content: validated.content,
+              color: validated.color,
+              size: validated.size,
+              isUrgent: validated.isUrgent,
+              displaySeconds: validated.displaySeconds,
+              startsAt: validated.startsAt,
+              endsAt: validated.endsAt,
+              publishedAt: validated.publishedAt,
+              isActive: validated.isDraft ? false : validated.isActive,
+              isDraft: validated.isDraft,
+              showInTicker: validated.showInTicker,
+              sortOrder: validated.sortOrder,
+              createdBy: admin.username,
+              updatedBy: admin.username,
+              createdAt: createdAtIso,
+              updatedAt: nowIso,
+            });
+          } catch {
+            // Non-blocking D1 sync
+          }
+        }
         clearPublicReadCache('news');
         await logAdminAudit(cfg, admin.idToken, admin.username, 'update_news', 'news', id).catch(() => {});
         return jsonResponse(ctx, {
@@ -7044,18 +8402,24 @@ ${
           item: {
             id,
             ...validated,
-            createdAt: normalizeIsoTimestamp(fullDoc.createdAt),
-            updatedAt: new Date().toISOString(),
+            createdAt: createdAtIso,
+            updatedAt: nowIso,
           },
         });
       }
 
       if (newsItemMatch && method === 'DELETE') {
         const id = newsItemMatch[1];
-        const existingDoc = await getDoc<Record<string, unknown>>(cfg, `news/${id}`, authObj);
-        if (!existingDoc) return jsonResponse(ctx, { error: 'الخبر غير موجود.' }, 404);
+        const existingDoc = await getDoc<Record<string, unknown>>(cfg, `news/${id}`, authObj).catch(() => null);
+        const existingD1 = !existingDoc && env.DB ? await getNewsByIdD1(env.DB, id).catch(() => null) : null;
+        if (!existingDoc && !existingD1) return jsonResponse(ctx, { error: 'الخبر غير موجود.' }, 404);
         await createSystemBackupSnapshot(cfg, authObj, 'pre_news_delete', admin.username, { newsId: id }).catch(() => {});
-        await deleteDoc(cfg, `news/${id}`, authObj);
+        if (existingDoc) {
+          await deleteDoc(cfg, `news/${id}`, authObj).catch(() => {});
+        }
+        if (env.DB) {
+          await deleteNewsD1(env.DB, id).catch(() => {});
+        }
         clearPublicReadCache('news');
         await logAdminAudit(cfg, admin.idToken, admin.username, 'delete_news', 'news', id).catch(() => {});
         return jsonResponse(ctx, { ok: true, id });
@@ -7063,13 +8427,33 @@ ${
 
       // ---------- ADMIN BOOKS ----------
       if (method === 'GET' && path === '/api/admin/books') {
+        const r2Configured = Boolean(env.MEDIA_BUCKET);
         const booksCacheKey = `${scopeKey}:admin_books:${admin.idToken ? 'auth' : 'pub'}`;
         const canUseCache = !isMockedFetchActive() || allowAdminCacheInMock;
         const forceRefresh = url.searchParams.get('refresh') === '1';
         if (canUseCache && !forceRefresh) {
           const hit = adminReadCache.get(booksCacheKey);
           if (hit && hit.expiresAt > Date.now()) {
-            return jsonResponse(ctx, hit.value);
+            return jsonResponse(ctx, { ...(hit.value as Record<string, unknown>), r2Configured });
+          }
+        }
+        if (env.DB) {
+          try {
+            const hasRows = await hasAnyTableRowsD1(env.DB, 'books');
+            if (hasRows) {
+              const d1Books = await listBooksD1(env.DB, false);
+              const books = sortSerializedBooks(d1Books.map((b) => serializeBookDoc(d1BookToFirestoreShape(b), false)));
+              if (canUseCache) {
+                lastKnownAdminBooksMap.set(scopeKey, books);
+                adminReadCache.set(booksCacheKey, {
+                  value: { books, dbStatus: 'ok' as DbStatusState, staleSnapshot: false, r2Configured },
+                  expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
+                });
+              }
+              return jsonResponse(ctx, { books, dbStatus: 'ok' as DbStatusState, staleSnapshot: false, r2Configured });
+            }
+          } catch {
+            // Fall through to memory cache / Firestore
           }
         }
         const prevBooks = canUseCache ? lastKnownAdminBooksMap.get(scopeKey) || [] : [];
@@ -7079,6 +8463,7 @@ ${
             quotaDegraded: true,
             staleSnapshot: prevBooks.length > 0,
             dbStatus: 'quota_exceeded' as DbStatusState,
+            r2Configured,
             dbError: 'تم بلوغ الحد اليومي لقراءة Firestore مؤقتاً. يتم عرض آخر قائمة كتب محفوظة مؤقتاً.',
           });
         }
@@ -7087,13 +8472,11 @@ ${
             pageSize: 100,
             maxDocs: 100,
           });
-          const books = docs
-            .map((d) => serializeBookDoc(d, false))
-            .sort((a, b) => a.sortOrder - b.sortOrder || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+          const books = sortSerializedBooks(docs.map((d) => serializeBookDoc(d, false)));
           if (canUseCache) {
             clearQuotaCooldown(cfg);
             lastKnownAdminBooksMap.set(scopeKey, books);
-            const payload = { books, dbStatus: 'ok' as DbStatusState, staleSnapshot: false };
+            const payload = { books, dbStatus: 'ok' as DbStatusState, staleSnapshot: false, r2Configured };
             adminReadCache.set(booksCacheKey, {
               value: payload,
               expiresAt: Date.now() + ADMIN_READ_CACHE_TTL_MS,
@@ -7103,7 +8486,7 @@ ${
               warmPublicReadCache(cfg, 'books', publishedDocs, BOOKS_CACHE_TTL_MS);
             }
           }
-          return jsonResponse(ctx, { books, dbStatus: 'ok' as DbStatusState, staleSnapshot: false });
+          return jsonResponse(ctx, { books, dbStatus: 'ok' as DbStatusState, staleSnapshot: false, r2Configured });
         } catch (err) {
           if (isQuotaOrTransientDbError(err)) {
             if (isExplicitQuotaError(err)) markQuotaExceeded(cfg);
@@ -7113,6 +8496,7 @@ ${
               quotaDegraded: classified.status === 'quota_exceeded',
               staleSnapshot: prevBooks.length > 0,
               dbStatus: classified.status as DbStatusState,
+              r2Configured,
               dbError:
                 classified.status === 'quota_exceeded'
                   ? 'تم بلوغ الحد اليومي لقراءة Firestore مؤقتاً. يتم الحفاظ على آخر قائمة كتب محفوظة دون مسح البيانات.'
@@ -7121,6 +8505,96 @@ ${
           }
           throw err;
         }
+      }
+
+      if (method === 'POST' && path === '/api/admin/books/upload-pdf') {
+        const MAX_BOOK_PDF_BYTES = 40 * 1024 * 1024;
+        const reqContentType = (request.headers.get('content-type') || '').toLowerCase();
+        let bytes: Uint8Array;
+
+        if (reqContentType.includes('application/json')) {
+          const body = await readJsonBody(request);
+          const dataUrl = typeof body.fileDataUrl === 'string' ? body.fileDataUrl.trim() : '';
+          if (!dataUrl.startsWith('data:application/pdf;base64,')) {
+            return jsonResponse(ctx, { error: 'يرجى رفع ملف بصيغة PDF صالحة فقط.' }, 400);
+          }
+          if (env.MEDIA_BUCKET) {
+            try {
+              const up = await uploadBase64DataUrlToR2(env.MEDIA_BUCKET, `books/${generateId('pdf')}`, dataUrl, {
+                maxBytes: MAX_BOOK_PDF_BYTES,
+              });
+              return jsonResponse(
+                ctx,
+                { ok: true, pdfUrl: up.publicUrl, r2Key: up.key, sizeBytes: up.sizeBytes },
+                201
+              );
+            } catch (err) {
+              return jsonResponse(
+                ctx,
+                { error: err instanceof Error ? err.message : 'تعذر تخزين ملف PDF في الخادم.' },
+                400
+              );
+            }
+          }
+          const b64 = dataUrl.slice('data:application/pdf;base64,'.length).replace(/\s+/g, '');
+          const estBytes = Math.floor((b64.length * 3) / 4);
+          if (estBytes > 550 * 1024) {
+            return jsonResponse(
+              ctx,
+              { error: 'خدمة تخزين الملفات الكبيرة (R2) غير مفعلة لهذه البيئة للملفات الأكبر من 550 كيلوبايت.' },
+              413
+            );
+          }
+          return jsonResponse(ctx, { ok: true, pdfUrl: dataUrl, r2Key: '', sizeBytes: estBytes }, 201);
+        }
+
+        const rawBuf = await request.arrayBuffer();
+        bytes = new Uint8Array(rawBuf);
+        if (bytes.byteLength === 0) {
+          return jsonResponse(ctx, { error: 'الملف المرفوع فارغ.' }, 400);
+        }
+        if (bytes.byteLength > MAX_BOOK_PDF_BYTES) {
+          return jsonResponse(ctx, { error: 'حجم ملف PDF يتجاوز الحد الأقصى المسموح (40 ميجابايت).' }, 413);
+        }
+        const headerText = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(1024, bytes.byteLength)));
+        if (!headerText.includes('%PDF')) {
+          return jsonResponse(ctx, { error: 'الملف المختار ليس ملف PDF صالحاً (%PDF غير موجود).' }, 400);
+        }
+
+        if (env.MEDIA_BUCKET) {
+          const key = `books/${generateId('pdf')}.pdf`;
+          await env.MEDIA_BUCKET.put(key, bytes, {
+            httpMetadata: {
+              contentType: 'application/pdf',
+              cacheControl: 'public, max-age=3600',
+            },
+          });
+          trackR2ClassA(bytes.byteLength);
+          return jsonResponse(
+            ctx,
+            {
+              ok: true,
+              pdfUrl: buildMediaPublicUrl(key),
+              r2Key: key,
+              sizeBytes: bytes.byteLength,
+            },
+            201
+          );
+        }
+
+        if (bytes.byteLength > 550 * 1024) {
+          return jsonResponse(
+            ctx,
+            { error: 'خدمة تخزين الملفات الكبيرة (R2) غير مفعلة لهذه البيئة للملفات الأكبر من 550 كيلوبايت.' },
+            413
+          );
+        }
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const dataUrl = `data:application/pdf;base64,${btoa(binary)}`;
+        return jsonResponse(ctx, { ok: true, pdfUrl: dataUrl, r2Key: '', sizeBytes: bytes.byteLength }, 201);
       }
 
       if (method === 'POST' && path === '/api/admin/books') {
@@ -7137,6 +8611,35 @@ ${
         }
 
         const id = generateId('book');
+        let resolvedPdfUrl = validated.pdfUrl;
+        let pdfR2Key = '';
+
+        if (resolvedPdfUrl.startsWith('data:application/pdf;base64,') && resolvedPdfUrl.length > 740_000) {
+          if (!env.MEDIA_BUCKET) {
+            return jsonResponse(
+              ctx,
+              {
+                error:
+                  'حجم ملف PDF يتجاوز الحد المسموح لتخزين Firestore المباشر (550 كيلوبايت) دون تفعيل R2. ارفع الملف عبر أداة الرفع المباشر أو أضف رابطاً.',
+              },
+              413
+            );
+          }
+          const uploaded = await uploadBase64DataUrlToR2(env.MEDIA_BUCKET, `books/${id}_doc`, resolvedPdfUrl, {
+            maxBytes: 40 * 1024 * 1024,
+          });
+          resolvedPdfUrl = uploaded.publicUrl;
+          pdfR2Key = uploaded.key;
+        } else if (resolvedPdfUrl.startsWith('/api/media/')) {
+          try {
+            const candidateKey = decodeURIComponent(resolvedPdfUrl.slice('/api/media/'.length).split('?')[0]);
+            if (isValidR2Key(candidateKey)) pdfR2Key = candidateKey;
+          } catch {
+            // ignore malformed URI
+          }
+        }
+
+        const nowIso = new Date().toISOString();
         const docData: Record<string, unknown> = {
           id,
           title: validated.title,
@@ -7145,7 +8648,8 @@ ${
           subject: validated.subject,
           category: validated.category,
           coverUrl: validated.coverUrl,
-          pdfUrl: validated.pdfUrl,
+          pdfUrl: resolvedPdfUrl,
+          ...(pdfR2Key ? { pdfR2Key } : {}),
           fileSize: validated.fileSize,
           downloadsCount: 0,
           isPublished: validated.isPublished,
@@ -7153,45 +8657,109 @@ ${
         };
 
         await createDoc(cfg, 'books', id, docData, ['createdAt', 'updatedAt'], authObj);
-        clearPublicReadCache('books');
+
+        if (env.DB) {
+          try {
+            if (await hasAnyTableRowsD1(env.DB, 'books')) {
+              await upsertBookD1(env.DB, {
+                id,
+                title: validated.title,
+                description: validated.description,
+                grade: validated.grade,
+                subject: validated.subject,
+                category: validated.category,
+                coverUrl: validated.coverUrl,
+                coverR2Key: '',
+                pdfUrl: resolvedPdfUrl,
+                pdfR2Key,
+                fileSize: validated.fileSize,
+                downloadsCount: 0,
+                isPublished: validated.isPublished,
+                sortOrder: validated.sortOrder,
+                createdBy: admin.username,
+                updatedBy: admin.username,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
+          } catch {
+            // Non-blocking D1 mirror sync
+          }
+        }
+
+        const serialized = upsertBookInMemoryCaches(cfg, scopeKey, {
+          id,
+          data: { ...docData, createdAt: nowIso, updatedAt: nowIso },
+        });
+
         await logAdminAudit(cfg, admin.idToken, admin.username, 'create_book', 'books', id, {
           grade: validated.grade,
           subject: validated.subject,
           isPublished: validated.isPublished,
         }).catch(() => {});
 
-        const nowIso = new Date().toISOString();
-        return jsonResponse(
-          ctx,
-          {
-            ok: true,
-            item: serializeBookDoc({ id, data: { ...docData, createdAt: nowIso, updatedAt: nowIso } }, false),
-          },
-          201
-        );
+        return jsonResponse(ctx, { ok: true, item: serialized }, 201);
       }
 
       const bookItemMatch = path.match(/^\/api\/admin\/books\/([a-zA-Z0-9_-]+)$/);
       if (bookItemMatch && method === 'PATCH') {
         const id = bookItemMatch[1];
-        const existingDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, authObj);
-        if (!existingDoc) return jsonResponse(ctx, { error: 'الكتاب غير موجود.' }, 404);
+        const cachedBook = (lastKnownAdminBooksMap.get(scopeKey) || []).find((b) => b.id === id) || null;
+        let existingData: Record<string, unknown> | null = null;
+        let existingCreateTime: string | undefined;
+
+        if (!isQuotaCooldownActive(cfg)) {
+          try {
+            const existingDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, authObj);
+            if (existingDoc) {
+              existingData = existingDoc.data;
+              existingCreateTime = existingDoc.createTime;
+            }
+          } catch (err) {
+            if (!isQuotaOrTransientDbError(err)) throw err;
+            if (isExplicitQuotaError(err)) markQuotaExceeded(cfg);
+          }
+        }
+
+        if (!existingData && env.DB) {
+          try {
+            const d1Book = await getBookByIdD1(env.DB, id);
+            if (d1Book) {
+              const shape = d1BookToFirestoreShape(d1Book);
+              existingData = shape.data;
+              existingCreateTime = shape.createTime;
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        if (!existingData && cachedBook) {
+          const cachedRawPdf = publicBookFileCache.get(`${scopeKey}:book_file:${id}`)?.rawPdf;
+          existingData = {
+            ...cachedBook,
+            pdfUrl: cachedRawPdf || cachedBook.pdfUrl,
+          };
+          existingCreateTime = cachedBook.createdAt;
+        }
+
+        if (!existingData) return jsonResponse(ctx, { error: 'الكتاب غير موجود.' }, 404);
 
         const body = await readJsonBody(request);
         const mergedRaw = {
-          title: body.title !== undefined ? body.title : existingDoc.data.title,
-          description: body.description !== undefined ? body.description : existingDoc.data.description,
-          grade: body.grade !== undefined ? body.grade : existingDoc.data.grade,
-          subject: body.subject !== undefined ? body.subject : existingDoc.data.subject,
-          category: body.category !== undefined ? body.category : existingDoc.data.category,
-          coverUrl: body.coverUrl !== undefined ? body.coverUrl : existingDoc.data.coverUrl,
+          title: body.title !== undefined ? body.title : existingData.title,
+          description: body.description !== undefined ? body.description : existingData.description,
+          grade: body.grade !== undefined ? body.grade : existingData.grade,
+          subject: body.subject !== undefined ? body.subject : existingData.subject,
+          category: body.category !== undefined ? body.category : existingData.category,
+          coverUrl: body.coverUrl !== undefined ? body.coverUrl : existingData.coverUrl,
           pdfUrl:
             typeof body.pdfUrl === 'string' && body.pdfUrl.trim() && !body.pdfUrl.startsWith('/api/books/')
               ? body.pdfUrl
-              : existingDoc.data.pdfUrl,
-          fileSize: body.fileSize !== undefined ? body.fileSize : existingDoc.data.fileSize,
-          isPublished: body.isPublished !== undefined ? body.isPublished : existingDoc.data.isPublished,
-          sortOrder: body.sortOrder !== undefined ? body.sortOrder : existingDoc.data.sortOrder,
+              : existingData.pdfUrl,
+          fileSize: body.fileSize !== undefined ? body.fileSize : existingData.fileSize,
+          isPublished: body.isPublished !== undefined ? body.isPublished : existingData.isPublished,
+          sortOrder: body.sortOrder !== undefined ? body.sortOrder : existingData.sortOrder,
         };
 
         let validated;
@@ -7205,6 +8773,53 @@ ${
           );
         }
 
+        let resolvedPdfUrl = validated.pdfUrl;
+        let previousPdfR2Key =
+          typeof existingData.pdfR2Key === 'string' && existingData.pdfR2Key
+            ? existingData.pdfR2Key
+            : '';
+        if (
+          !previousPdfR2Key &&
+          typeof existingData.pdfUrl === 'string' &&
+          existingData.pdfUrl.startsWith('/api/media/')
+        ) {
+          try {
+            const candidatePrevKey = decodeURIComponent(
+              existingData.pdfUrl.slice('/api/media/'.length).split('?')[0]
+            );
+            if (isValidR2Key(candidatePrevKey)) previousPdfR2Key = candidatePrevKey;
+          } catch {
+            // ignore
+          }
+        }
+        let pdfR2Key = previousPdfR2Key;
+        if (resolvedPdfUrl.startsWith('data:application/pdf;base64,') && resolvedPdfUrl.length > 740_000) {
+          if (!env.MEDIA_BUCKET) {
+            return jsonResponse(
+              ctx,
+              {
+                error:
+                  'حجم ملف PDF يتجاوز الحد المسموح لتخزين Firestore المباشر (550 كيلوبايت) دون تفعيل R2.',
+              },
+              413
+            );
+          }
+          const uploaded = await uploadBase64DataUrlToR2(env.MEDIA_BUCKET, `books/${id}_doc_${Date.now()}`, resolvedPdfUrl, {
+            maxBytes: 40 * 1024 * 1024,
+          });
+          resolvedPdfUrl = uploaded.publicUrl;
+          pdfR2Key = uploaded.key;
+        } else if (resolvedPdfUrl.startsWith('/api/media/')) {
+          try {
+            const candidateKey = decodeURIComponent(resolvedPdfUrl.slice('/api/media/'.length).split('?')[0]);
+            if (isValidR2Key(candidateKey)) pdfR2Key = candidateKey;
+          } catch {
+            // ignore
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const createdAt = String(existingData.createdAt || existingCreateTime || nowIso);
         const fullDoc: Record<string, unknown> = {
           id,
           title: validated.title,
@@ -7213,32 +8828,99 @@ ${
           subject: validated.subject,
           category: validated.category,
           coverUrl: validated.coverUrl,
-          pdfUrl: validated.pdfUrl,
+          pdfUrl: resolvedPdfUrl,
+          ...(pdfR2Key ? { pdfR2Key } : {}),
           fileSize: validated.fileSize,
-          downloadsCount: Math.max(0, Number(existingDoc.data.downloadsCount || 0)),
+          downloadsCount: Math.max(0, Number(existingData.downloadsCount || 0)),
           isPublished: validated.isPublished,
           sortOrder: validated.sortOrder,
-          createdAt: existingDoc.data.createdAt || existingDoc.createTime || new Date().toISOString(),
+          createdAt,
         };
 
         await setDoc(cfg, `books/${id}`, fullDoc, ['updatedAt'], authObj);
-        clearPublicReadCache('books');
-        await logAdminAudit(cfg, admin.idToken, admin.username, 'update_book', 'books', id).catch(() => {});
-        return jsonResponse(ctx, {
-          ok: true,
-          item: serializeBookDoc(
-            { id, data: { ...fullDoc, updatedAt: new Date().toISOString() } },
-            false
-          ),
+        if (previousPdfR2Key && previousPdfR2Key !== pdfR2Key && env.MEDIA_BUCKET) {
+          await deleteR2KeysSafe(env.MEDIA_BUCKET, [previousPdfR2Key]);
+        }
+
+        if (env.DB) {
+          try {
+            if (await hasAnyTableRowsD1(env.DB, 'books')) {
+              await upsertBookD1(env.DB, {
+                id,
+                title: validated.title,
+                description: validated.description,
+                grade: validated.grade,
+                subject: validated.subject,
+                category: validated.category,
+                coverUrl: validated.coverUrl,
+                coverR2Key: '',
+                pdfUrl: resolvedPdfUrl,
+                pdfR2Key,
+                fileSize: validated.fileSize,
+                downloadsCount: Math.max(0, Number(existingData.downloadsCount || 0)),
+                isPublished: validated.isPublished,
+                sortOrder: validated.sortOrder,
+                createdBy: admin.username,
+                updatedBy: admin.username,
+                createdAt,
+                updatedAt: nowIso,
+              });
+            }
+          } catch {
+            // Non-blocking D1 sync
+          }
+        }
+
+        const serialized = upsertBookInMemoryCaches(cfg, scopeKey, {
+          id,
+          data: { ...fullDoc, updatedAt: nowIso },
         });
+        await logAdminAudit(cfg, admin.idToken, admin.username, 'update_book', 'books', id).catch(() => {});
+        return jsonResponse(ctx, { ok: true, item: serialized });
       }
 
       if (bookItemMatch && method === 'DELETE') {
         const id = bookItemMatch[1];
-        const existingDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, authObj);
-        if (!existingDoc) return jsonResponse(ctx, { error: 'الكتاب غير موجود.' }, 404);
+        const cachedBook = (lastKnownAdminBooksMap.get(scopeKey) || []).find((b) => b.id === id) || null;
+        let existingDocData: Record<string, unknown> | null = null;
+        if (!isQuotaCooldownActive(cfg)) {
+          try {
+            const existingDoc = await getDoc<Record<string, unknown>>(cfg, `books/${id}`, authObj);
+            if (!existingDoc) {
+              return jsonResponse(ctx, { error: 'الكتاب غير موجود.' }, 404);
+            }
+            existingDocData = existingDoc.data;
+          } catch (err) {
+            if (!isQuotaOrTransientDbError(err)) throw err;
+            if (isExplicitQuotaError(err)) markQuotaExceeded(cfg);
+          }
+        }
+
         await deleteDoc(cfg, `books/${id}`, authObj);
-        clearPublicReadCache('books');
+        const r2KeysToDelete: string[] = [];
+        if (env.DB) {
+          try {
+            const deleted = await deleteBookD1(env.DB, id);
+            if (deleted?.pdfR2Key) r2KeysToDelete.push(deleted.pdfR2Key);
+          } catch {
+            // Non-blocking
+          }
+        }
+        if (existingDocData && typeof existingDocData.pdfR2Key === 'string' && existingDocData.pdfR2Key) {
+          r2KeysToDelete.push(existingDocData.pdfR2Key);
+        }
+        if (cachedBook?.pdfUrl && cachedBook.pdfUrl.startsWith('/api/media/')) {
+          try {
+            const candidate = decodeURIComponent(cachedBook.pdfUrl.slice('/api/media/'.length).split('?')[0]);
+            if (isValidR2Key(candidate)) r2KeysToDelete.push(candidate);
+          } catch {
+            // ignore
+          }
+        }
+        if (r2KeysToDelete.length > 0 && env.MEDIA_BUCKET) {
+          await deleteR2KeysSafe(env.MEDIA_BUCKET, Array.from(new Set(r2KeysToDelete)));
+        }
+        removeBookFromMemoryCaches(cfg, scopeKey, id);
         await logAdminAudit(cfg, admin.idToken, admin.username, 'delete_book', 'books', id).catch(() => {});
         return jsonResponse(ctx, { ok: true, id });
       }
@@ -7552,6 +9234,8 @@ ${
 
       // ---------- ADMIN ORDERS ----------
       if (method === 'POST' && path === '/api/admin/orders/manual') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const body = await readJsonBody(request);
         const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
         if (fullName.length < 2 || fullName.length > 100) {
@@ -7718,6 +9402,8 @@ ${
 
       const orderAdminMatch = path.match(/^\/api\/admin\/orders\/([a-zA-Z0-9_-]+)$/);
       if (orderAdminMatch && method === 'PATCH') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const id = orderAdminMatch[1];
         const orderDoc = await getDoc<Record<string, unknown>>(cfg, `orders/${id}`, authObj);
         if (!orderDoc) return jsonResponse(ctx, { error: 'الطلب غير موجود.' }, 404);
@@ -7818,6 +9504,8 @@ ${
       }
 
       if (orderAdminMatch && method === 'DELETE') {
+        const compBlock = await rejectIfCompetitionAdminCommercial();
+        if (compBlock) return compBlock;
         const id = orderAdminMatch[1];
         await deleteDoc(cfg, `orders/${id}`, authObj);
         adminReadCache.clear();
@@ -8049,6 +9737,31 @@ ${
           if (!check.ok) {
             return jsonResponse(ctx, { error: check.error }, check.status);
           }
+        }
+        const effectiveCompMode =
+          typeof body.competitionMode === 'boolean' ? body.competitionMode : current.competitionMode;
+        const hasCommercialSettingsMutation =
+          body.resetToRegularPrices === true ||
+          body.qureoOfferPrice !== undefined ||
+          body.finOfferPrice !== undefined ||
+          body.bundleOfferPrice !== undefined ||
+          body.qureoOldPrice !== undefined ||
+          body.finOldPrice !== undefined ||
+          body.bundleOldPrice !== undefined ||
+          body.afterOfferMode !== undefined ||
+          body.ordersEnabled !== undefined ||
+          body.paymentWalletNumber !== undefined ||
+          body.adCenterAction !== undefined ||
+          body.libraryAd !== undefined ||
+          body.libraryAdWorkflowAction !== undefined ||
+          body.promoBanner !== undefined ||
+          body.heroPromo !== undefined;
+        if (effectiveCompMode && hasCommercialSettingsMutation) {
+          return jsonResponse(
+            ctx,
+            { error: 'الوضع الحالي (وضع المسابقة) يمنع تعديل الأسعار أو العروض أو الإعلانات أو الطلبات التجارية.' },
+            403
+          );
         }
         const resetToRegular = body.resetToRegularPrices === true;
 

@@ -28,6 +28,9 @@ function buildDownloadHref(pdfUrl: string): string {
   if (pdfUrl.startsWith('/api/books/') && pdfUrl.endsWith('/file')) {
     return `${pdfUrl}?download=1`;
   }
+  if (pdfUrl.startsWith('/api/media/') && !pdfUrl.includes('download=1')) {
+    return `${pdfUrl}${pdfUrl.includes('?') ? '&' : '?'}download=1`;
+  }
   return pdfUrl;
 }
 
@@ -104,6 +107,17 @@ export const BooksLibraryPage: React.FC<BooksLibraryPageProps> = ({ onBackToLibr
 
   useEffect(() => {
     void loadBooks(false);
+    const onBooksUpdated = () => {
+      const fresh = getCachedBooks();
+      if (fresh) {
+        setBooks(fresh);
+        setLoading(false);
+      } else {
+        void loadBooks(true);
+      }
+    };
+    window.addEventListener('crovo:books-updated', onBooksUpdated);
+    return () => window.removeEventListener('crovo:books-updated', onBooksUpdated);
   }, [loadBooks]);
 
   const toggleSaveBook = (bookId: string) => {
@@ -139,6 +153,18 @@ export const BooksLibraryPage: React.FC<BooksLibraryPageProps> = ({ onBackToLibr
     }
   };
 
+  const handleOpenPreview = (book: BookItem) => {
+    setPreviewBook(book);
+    void api
+      .trackEvent({
+        eventType: 'book_view',
+        query: book.title.slice(0, 60),
+        grade: book.grade,
+        section: book.subject,
+      })
+      .catch(() => {});
+  };
+
   const handleRecordDownload = (book: BookItem) => {
     setBooks((prev) =>
       prev.map((item) =>
@@ -148,6 +174,14 @@ export const BooksLibraryPage: React.FC<BooksLibraryPageProps> = ({ onBackToLibr
       )
     );
     void api.trackBookDownload(book.id).catch(() => {});
+    void api
+      .trackEvent({
+        eventType: 'book_download',
+        query: book.title.slice(0, 60),
+        grade: book.grade,
+        section: book.subject,
+      })
+      .catch(() => {});
     showToast('جاري بدء تحميل ملف PDF...');
   };
 
@@ -287,7 +321,7 @@ export const BooksLibraryPage: React.FC<BooksLibraryPageProps> = ({ onBackToLibr
                   {/* Cover Preview Button */}
                   <button
                     type="button"
-                    onClick={() => setPreviewBook(book)}
+                    onClick={() => handleOpenPreview(book)}
                     className="w-full h-28 sm:h-36 rounded-2xl clay-inset flex flex-col items-center justify-center gap-1.5 text-indigo-600 relative overflow-hidden cursor-pointer group"
                     aria-label={`معاينة ${book.title}`}
                   >
@@ -338,7 +372,7 @@ export const BooksLibraryPage: React.FC<BooksLibraryPageProps> = ({ onBackToLibr
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setPreviewBook(book)}
+                      onClick={() => handleOpenPreview(book)}
                       className="flex-1 clay-purple-soft py-2 px-2 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 font-ios cursor-pointer"
                     >
                       <Eye className="w-3.5 h-3.5 shrink-0" />

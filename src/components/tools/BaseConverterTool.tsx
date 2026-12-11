@@ -5,7 +5,7 @@ import {
   formatBitGroups,
   parseBigIntBase,
 } from '../../utils/studentToolsLogic';
-import { useCopyState } from './ToolShell';
+import { ToolAlert, useCopyState } from './ToolShell';
 
 const BASES = Array.from({ length: 35 }, (_, i) => i + 2);
 
@@ -63,9 +63,9 @@ export const BaseConverterTool: React.FC = () => {
   ];
 
   return (
-    <div className="clay-card p-4 sm:p-6 space-y-4">
+    <div className="clay-card p-3.5 sm:p-6 space-y-4">
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <div className="sm:col-span-2 space-y-1">
+        <div className="sm:col-span-2 space-y-1 min-w-0">
           <label className="text-xs font-bold font-ios text-slate-600 block">
             الرقم (يدعم بادئات 0x و 0b و 0o)
           </label>
@@ -80,7 +80,7 @@ export const BaseConverterTool: React.FC = () => {
           />
         </div>
 
-        <div className="space-y-1">
+        <div className="space-y-1 min-w-0">
           <label className="text-xs font-bold font-ios text-slate-600 block">النظام المدخل</label>
           <select
             value={fromBase}
@@ -97,19 +97,15 @@ export const BaseConverterTool: React.FC = () => {
         </div>
       </div>
 
-      {parsed.error && (
-        <div className="bg-rose-50 text-rose-700 px-3.5 py-2.5 rounded-xl text-xs font-bold font-ios">
-          {parsed.error}
-        </div>
-      )}
+      {parsed.error && <ToolAlert tone="error">{parsed.error}</ToolAlert>}
 
       {parsed.value !== null && (
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="space-y-2">
             <span className="text-xs font-bold font-ios text-slate-600 block">
               النتائج (اضغط على أي نتيجة للنسخ)
             </span>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
               {standardBases.map(([label, base]) => {
                 const formatted = parsed.value!.toString(base).toUpperCase();
                 return (
@@ -117,7 +113,7 @@ export const BaseConverterTool: React.FC = () => {
                     key={base}
                     type="button"
                     onClick={() => void triggerCopy(formatted, `base-${base}`)}
-                    className="clay-inset p-3 rounded-2xl text-left flex flex-col gap-1 cursor-pointer hover:ring-1 hover:ring-indigo-300 transition"
+                    className="clay-inset p-3 rounded-2xl text-left flex flex-col gap-1 cursor-pointer hover:ring-1 hover:ring-indigo-300 transition min-w-0"
                   >
                     <div className="flex items-center justify-between w-full text-[11px] font-bold text-slate-500 font-mono">
                       <span>{label}</span>
@@ -134,80 +130,84 @@ export const BaseConverterTool: React.FC = () => {
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold font-ios text-slate-600 block">نظام مخصص</label>
-            <div className="flex gap-2">
-              <select
-                value={customBase}
-                onChange={(e) => setCustomBase(Number(e.target.value))}
-                dir="ltr"
-                className="w-24 min-h-[46px] px-3 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
-              >
-                {BASES.map((b) => (
-                  <option key={b} value={b}>
-                    {b}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                dir="ltr"
-                onClick={() =>
-                  void triggerCopy(parsed.value!.toString(customBase).toUpperCase(), 'custom')
-                }
-                className="flex-1 clay-inset px-4 py-2.5 rounded-2xl font-mono text-xs sm:text-sm font-bold text-slate-900 text-left break-all cursor-pointer"
-              >
-                {parsed.value.toString(customBase).toUpperCase()}
-              </button>
-            </div>
-          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-2 min-w-0">
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold font-ios text-slate-600 block">نظام مخصص</label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <select
+                    value={customBase}
+                    onChange={(e) => setCustomBase(Number(e.target.value))}
+                    dir="ltr"
+                    className="sm:w-24 min-h-[46px] px-3 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
+                  >
+                    {BASES.map((b) => (
+                      <option key={b} value={b}>
+                        Base {b}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    dir="ltr"
+                    onClick={() =>
+                      void triggerCopy(parsed.value!.toString(customBase).toUpperCase(), 'custom')
+                    }
+                    className="flex-1 min-w-0 min-h-[46px] clay-inset px-4 py-2.5 rounded-2xl font-mono text-xs sm:text-sm font-bold text-slate-900 text-left break-all cursor-pointer"
+                  >
+                    {parsed.value.toString(customBase).toUpperCase()}
+                  </button>
+                </div>
+              </div>
 
-          <div className="space-y-1.5">
-            <span className="text-xs font-bold font-ios text-slate-600 block">
-              تجميع البتات (4-bit groups)
-            </span>
-            <div
-              dir="ltr"
-              className="clay-inset px-4 py-3 rounded-2xl font-mono text-xs text-slate-900 break-all"
-            >
-              {formatBitGroups(parsed.value)}
+              <div className="space-y-1.5">
+                <span className="text-xs font-bold font-ios text-slate-600 block">
+                  تجميع البتات (4-bit groups)
+                </span>
+                <div
+                  dir="ltr"
+                  className="clay-inset px-4 py-3 rounded-2xl font-mono text-xs text-slate-900 break-all"
+                >
+                  {formatBitGroups(parsed.value)}
+                </div>
+              </div>
             </div>
-          </div>
 
-          <div className="space-y-2 pt-1 border-t border-slate-200/70">
-            <label className="text-xs font-bold font-ios text-slate-600 block">
-              عمليات Bitwise مع الرقم المدخل
-            </label>
-            <div className="flex gap-2" dir="ltr">
-              <input
-                type="text"
-                value={secondInput}
-                onChange={(e) => setSecondInput(e.target.value)}
-                placeholder="15"
-                className="flex-1 min-h-[46px] px-4 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
-              />
-              <select
-                value={bitwiseOp}
-                onChange={(e) => setBitwiseOp(e.target.value as BitwiseOp)}
-                className="w-28 min-h-[46px] px-3 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
-              >
-                <option value="AND">AND</option>
-                <option value="OR">OR</option>
-                <option value="XOR">XOR</option>
-                <option value="<<">&lt;&lt;</option>
-                <option value=">>">&gt;&gt;</option>
-              </select>
+            <div className="space-y-2 min-w-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-200/70">
+              <label className="text-xs font-bold font-ios text-slate-600 block">
+                عمليات Bitwise مع الرقم المدخل
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2" dir="ltr">
+                <input
+                  type="text"
+                  value={secondInput}
+                  onChange={(e) => setSecondInput(e.target.value)}
+                  placeholder="15"
+                  className="flex-1 min-w-0 min-h-[46px] px-4 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
+                />
+                <select
+                  value={bitwiseOp}
+                  onChange={(e) => setBitwiseOp(e.target.value as BitwiseOp)}
+                  className="sm:w-28 min-h-[46px] px-3 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
+                >
+                  <option value="AND">AND</option>
+                  <option value="OR">OR</option>
+                  <option value="XOR">XOR</option>
+                  <option value="<<">&lt;&lt;</option>
+                  <option value=">>">&gt;&gt;</option>
+                </select>
+              </div>
+              {bitwiseResult && (
+                <pre
+                  dir="ltr"
+                  className={`clay-inset p-3.5 rounded-2xl font-mono text-xs whitespace-pre-wrap break-all ${
+                    bitwiseResult.error ? 'text-rose-700' : 'text-slate-900'
+                  }`}
+                >
+                  {bitwiseResult.text}
+                </pre>
+              )}
             </div>
-            {bitwiseResult && (
-              <pre
-                dir="ltr"
-                className={`clay-inset p-3.5 rounded-2xl font-mono text-xs whitespace-pre-wrap break-all ${
-                  bitwiseResult.error ? 'text-rose-700' : 'text-slate-900'
-                }`}
-              >
-                {bitwiseResult.text}
-              </pre>
-            )}
           </div>
         </div>
       )}

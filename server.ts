@@ -95,12 +95,16 @@ function toWebRequest(req: ExpressRequest, signal?: AbortSignal): Request {
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
-  const body =
-    hasBody && req.body !== undefined
-      ? typeof req.body === 'string'
-        ? req.body
-        : JSON.stringify(req.body)
-      : undefined;
+  let body: BodyInit | undefined;
+  if (hasBody && req.body !== undefined) {
+    if (Buffer.isBuffer(req.body)) {
+      body = new Uint8Array(req.body);
+    } else if (typeof req.body === 'string') {
+      body = req.body;
+    } else {
+      body = JSON.stringify(req.body);
+    }
+  }
 
   return new Request(url, {
     method,
@@ -218,7 +222,47 @@ export async function createCrovoApp(options: CreateServerOptions = {}) {
     next();
   });
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: '45mb' }));
+  app.use(express.json({ limit: '60mb' }));
+  app.use(express.urlencoded({ limit: '60mb', extended: true }));
+
+  app.get('/robots.txt', (_req, res) => {
+    res.type('text/plain; charset=utf-8').send(
+      `User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: https://crovo-space.ai.studio/sitemap.xml\n`
+    );
+  });
+
+  app.get('/sitemap.xml', (_req, res) => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://crovo-space.ai.studio/</loc>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://crovo-space.ai.studio/books</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://crovo-space.ai.studio/news</loc>
+    <changefreq>daily</changefreq>
+    <priority>0.9</priority>
+  </url>
+  <url>
+    <loc>https://crovo-space.ai.studio/tools</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://crovo-space.ai.studio/reviews</loc>
+    <changefreq>weekly</changefreq>
+    <priority>0.7</priority>
+  </url>
+</urlset>`;
+    res.type('application/xml; charset=utf-8').send(xml);
+  });
 
   app.all('/api/*', async (req: ExpressRequest, res: ExpressResponse) => {
     const abortController = new AbortController();

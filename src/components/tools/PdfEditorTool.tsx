@@ -3,20 +3,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
-  CheckCircle2,
+  ArrowUp,
+  Check,
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Eraser,
   ExternalLink,
   FilePlus2,
+  FileUp,
   Highlighter,
   Image as ImageIcon,
   Layers,
+  Maximize2,
+  MessageSquarePlus,
   MousePointer2,
+  MoveHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   PenLine,
@@ -24,7 +33,12 @@ import {
   Plus,
   Redo2,
   RotateCw,
+  Scissors,
+  Search,
   Shapes,
+  SlidersHorizontal,
+  Square,
+  TextCursorInput,
   Trash2,
   Type as TypeIcon,
   Undo2,
@@ -34,65 +48,35 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { formatBytesAr } from '../../utils/studentToolsLogic';
+import { ToolAlert, ToolConfirmDialog, ToolDropzone, ToolProgressBar, useCopyState } from './ToolShell';
 import { loadPdfJs, loadPdfLib } from './pdfLoader';
-
-type EditorTool = 'select' | 'text' | 'pen' | 'hl' | 'shape' | 'erase' | 'sign' | 'img';
-type ShapeKind = 'rect' | 'ell' | 'line' | 'arrow';
-type HlMode = 'rect' | 'free';
-type FontChoice = 'Cairo' | 'Georgia,serif' | 'ui-monospace,Menlo,monospace';
-
-interface Annot {
-  type: 'text' | 'path' | 'line' | 'arrow' | 'rect' | 'ell' | 'img';
-  x?: number;
-  y?: number;
-  w?: number;
-  h?: number;
-  sx?: number;
-  sy?: number;
-  pts?: number[][];
-  text?: string;
-  size?: number;
-  font?: FontChoice;
-  bold?: number;
-  color?: string | null;
-  fill?: string | null;
-  width?: number;
-  alpha?: number;
-  marker?: boolean;
-  hl?: boolean;
-  erase?: boolean;
-  src?: string;
-  el?: HTMLImageElement;
-}
-
-interface PageState {
-  src: number;
-  inh: number;
-  extra: number;
-  blank?: boolean;
-  W?: number;
-  H?: number;
-  annots: Annot[];
-}
+import {
+  A4_SIZE,
+  type Annot,
+  type EditorTool,
+  type FontChoice,
+  type HlMode,
+  type PageState,
+  type PropsState,
+  type ShapeKind,
+  buildHybridExportPdf,
+  classifyPdfOpenError,
+  createEditorUid,
+  dataUrlToBytes,
+  estimateEditedPdfBytes,
+  filterPagesByRange,
+  isLikelyScannedPdf,
+  searchCachedPages,
+} from './pdfEditorExport';
 
 interface HistorySnapshot {
   s: PageState[];
   cur: number;
 }
 
-interface PropsState {
-  color: string;
-  fill: string | null;
-  width: number;
-  alpha: number;
-  font: FontChoice;
-  bold: number;
-  shape: ShapeKind;
-  hlm: HlMode;
-  textSize: number;
-}
+type SidebarTab = 'pages' | 'search' | 'notes';
+type FitMode = 'width' | 'page' | 'custom';
 
-const A4: [number, number] = [595.28, 841.89];
 const PRESET_COLORS = [
   '#000000',
   '#FFFFFF',
@@ -170,27 +154,27 @@ function rgbToHsv(r0: number, g0: number, b0: number): [number, number, number] 
   return [h, M ? d / M : 0, M];
 }
 
-function dataUrlToBytes(u: string): Uint8Array {
-  const b = atob(u.split(',')[1]);
-  const a = new Uint8Array(b.length);
-  for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
-  return a;
-}
-
 export const PdfEditorTool: React.FC = () => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const pageBoxRef = useRef<HTMLDivElement | null>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const overCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const selBarRef = useRef<HTMLDivElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
+  const mergePdfInputRef = useRef<HTMLInputElement | null>(null);
 
-  const srcBytesRef = useRef<Uint8Array | null>(null);
-  const pdfDocRef = useRef<any>(null);
+  const sourcesBytesRef = useRef<Map<string, Uint8Array>>(new Map());
+  const sourceSizesRef = useRef<Map<string, number>>(new Map());
+  const sourcePageCountsRef = useRef<Map<string, number>>(new Map());
+  const sourceDocsRef = useRef<Map<string, any>>(new Map());
+  const pageTextCacheRef = useRef<Map<string, string>>(new Map());
+
   const pagesRef = useRef<PageState[]>([]);
   const curRef = useRef<number>(0);
   const toolRef = useRef<EditorTool>('select');
   const zoomRef = useRef<number>(1);
+  const fitModeRef = useRef<FitMode>('width');
   const selRef = useRef<Annot | null>(null);
   const propsRef = useRef<PropsState>({
     color: '#000000',
@@ -218,26 +202,49 @@ export const PdfEditorTool: React.FC = () => {
     moved?: boolean;
   } | null>(null);
   const renderTokRef = useRef<number>(0);
+  const activeRenderTaskRef = useRef<any>(null);
+  const lastRenderedPageIdRef = useRef<string | null>(null);
+  const thumbTokRef = useRef<number>(0);
   const rafDrawRef = useRef<number>(0);
-  const thumbsOpenRef = useRef<boolean>(true);
+  const sidebarOpenRef = useRef<boolean>(true);
   const commitCooldownRef = useRef<boolean>(false);
   const outUrlRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const pinchRef = useRef<{ d: number; z: number; n?: number } | null>(null);
+  const commitCooldownTimerRef = useRef<number | null>(null);
+  const showPageTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef<boolean>(true);
 
   const [hasDoc, setHasDoc] = useState(false);
   const [fname, setFname] = useState('document');
   const [pageCount, setPageCount] = useState(0);
   const [curPage, setCurPage] = useState(0);
-  const [statusMsg, setStatusMsg] = useState('');
+  const [jumpInput, setJumpInput] = useState('1');
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [loadingMsg, setLoadingMsg] = useState('');
   const [toastMsg, setToastMsg] = useState('');
   const [activeTool, setActiveTool] = useState<EditorTool>('select');
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
-  const [saveLabel, setSaveLabel] = useState('حفظ وتصدير');
   const [zoomPct, setZoomPct] = useState(100);
-  const [thumbsOpen, setThumbsOpen] = useState(true);
+  const [fitMode, setFitMode] = useState<FitMode>('width');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('pages');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [propsSheetOpen, setPropsSheetOpen] = useState(false);
+  const [isScannedDoc, setIsScannedDoc] = useState(false);
+  const [currentPageText, setCurrentPageText] = useState('');
+
+  // Multi-select & drag-drop page management
+  const [selectedPageIds, setSelectedPageIds] = useState<Set<string>>(() => new Set());
+  const [draggedPageIdx, setDraggedPageIdx] = useState<number | null>(null);
+  const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchTextsVersion, setSearchTextsVersion] = useState(0);
+  const [activeHitCursor, setActiveHitCursor] = useState(0);
+
+  // Recent colors & UI ticks
   const [recentColors, setRecentColors] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('crovoRecent');
@@ -247,15 +254,20 @@ export const PdfEditorTool: React.FC = () => {
     }
   });
   const [, setUiTick] = useState(0);
+  const { copiedKey, triggerCopy } = useCopyState();
 
+  // Text & Note modal
   const [textModal, setTextModal] = useState<{
     open: boolean;
+    kind: 'text' | 'note';
     x: number;
     y: number;
     editing: Annot | null;
+    title: string;
     value: string;
-  }>({ open: false, x: 0, y: 0, editing: null, value: '' });
+  }>({ open: false, kind: 'text', x: 0, y: 0, editing: null, title: '', value: '' });
 
+  // Signature modal
   const [signModalOpen, setSignModalOpen] = useState(false);
   const [signInk, setSignInk] = useState('#0B1B4D');
   const sigCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -269,9 +281,11 @@ export const PdfEditorTool: React.FC = () => {
     bounds: { x1: 1e9, y1: 1e9, x2: -1e9, y2: -1e9 },
   });
 
+  // Page thumbnails
   const [pageThumbs, setPageThumbs] = useState<string[]>([]);
   const [loadingThumbs, setLoadingThumbs] = useState(false);
 
+  // Custom HSV Color Picker modal
   const [pickerModal, setPickerModal] = useState<{
     open: boolean;
     h: number;
@@ -281,9 +295,16 @@ export const PdfEditorTool: React.FC = () => {
     onDone: ((hex: string) => void) | null;
   }>({ open: false, h: 0, s: 1, v: 1, hex: '#000000', onDone: null });
   const pickerCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const pickerBoxRef = useRef<HTMLDivElement | null>(null);
   const pickerDownRef = useRef(false);
 
+  // Save & Export modal
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportName, setExportName] = useState('document-edited');
+  const [exportScope, setExportScope] = useState<'all' | 'custom'>('all');
+  const [exportRangeSpec, setExportRangeSpec] = useState('1-1');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveProgress, setSaveProgress] = useState(0);
   const [saveResult, setSaveResult] = useState<{
     url: string;
     info: string;
@@ -293,25 +314,69 @@ export const PdfEditorTool: React.FC = () => {
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(''), 2000);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(''), 2200);
   }, []);
 
   useEffect(() => {
-    thumbsOpenRef.current = thumbsOpen;
-  }, [thumbsOpen]);
+    sidebarOpenRef.current = sidebarOpen || mobileDrawerOpen;
+  }, [sidebarOpen, mobileDrawerOpen]);
 
-  useEffect(() => {
-    return () => {
-      if (rafDrawRef.current) {
-        window.cancelAnimationFrame(rafDrawRef.current);
-        rafDrawRef.current = 0;
+  const cleanupAllDocs = useCallback(async () => {
+    const docs = Array.from(sourceDocsRef.current.values());
+    sourceDocsRef.current.clear();
+    sourcesBytesRef.current.clear();
+    sourceSizesRef.current.clear();
+    sourcePageCountsRef.current.clear();
+    pageTextCacheRef.current.clear();
+    for (const d of docs) {
+      try {
+        await d?.destroy?.();
+      } catch {
+        // ignore cleanup errors
       }
-      void pdfDocRef.current?.destroy?.();
-      pdfDocRef.current = null;
-      if (outUrlRef.current) URL.revokeObjectURL(outUrlRef.current);
-      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    };
+    }
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      try {
+        activeRenderTaskRef.current?.cancel?.();
+      } catch {
+        // ignore cancel error
+      }
+      activeRenderTaskRef.current = null;
+      if (rafDrawRef.current) window.cancelAnimationFrame(rafDrawRef.current);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (commitCooldownTimerRef.current !== null) window.clearTimeout(commitCooldownTimerRef.current);
+      if (showPageTimerRef.current !== null) window.clearTimeout(showPageTimerRef.current);
+      if (baseCanvasRef.current) {
+        baseCanvasRef.current.width = 0;
+        baseCanvasRef.current.height = 0;
+      }
+      if (overCanvasRef.current) {
+        overCanvasRef.current.width = 0;
+        overCanvasRef.current.height = 0;
+      }
+      if (sigCanvasRef.current) {
+        sigCanvasRef.current.width = 0;
+        sigCanvasRef.current.height = 0;
+      }
+      if (pickerCanvasRef.current) {
+        pickerCanvasRef.current.width = 0;
+        pickerCanvasRef.current.height = 0;
+      }
+      void cleanupAllDocs();
+      pagesRef.current = [];
+      histRef.current = [];
+      futRef.current = [];
+      if (outUrlRef.current) {
+        URL.revokeObjectURL(outUrlRef.current);
+        outUrlRef.current = null;
+      }
+    };
+  }, [cleanupAllDocs]);
 
   const updHistButtons = useCallback(() => {
     setCanUndo(histRef.current.length > 0);
@@ -329,13 +394,18 @@ export const PdfEditorTool: React.FC = () => {
     if (!commitCooldownRef.current) {
       commit();
       commitCooldownRef.current = true;
-      window.setTimeout(() => {
+      if (commitCooldownTimerRef.current !== null) window.clearTimeout(commitCooldownTimerRef.current);
+      commitCooldownTimerRef.current = window.setTimeout(() => {
+        commitCooldownTimerRef.current = null;
         commitCooldownRef.current = false;
       }, 700);
     }
   }, [commit]);
 
   const measureBbox = useCallback((a: Annot) => {
+    if (a.type === 'note') {
+      return { x: (a.x || 0) - 14, y: (a.y || 0) - 14, w: 28, h: 28 };
+    }
     const over = overCanvasRef.current;
     const octx = over?.getContext('2d');
     if (a.type === 'text') {
@@ -371,12 +441,27 @@ export const PdfEditorTool: React.FC = () => {
   }, []);
 
   const paintAnnot = useCallback(
-    (ctx: CanvasRenderingContext2D, a: Annot, s: number, withSel: boolean) => {
+    (ctx: CanvasRenderingContext2D, a: Annot, s: number, withSel: boolean, noteIndex?: number) => {
       ctx.save();
       ctx.scale(s, s);
       ctx.globalAlpha = a.alpha == null ? 1 : a.alpha;
 
-      if (a.type === 'text') {
+      if (a.type === 'note') {
+        const cx = a.x || 0;
+        const cy = a.y || 0;
+        ctx.fillStyle = a.color || '#F59E0B';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.stroke();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '800 11px Cairo, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(noteIndex || '★'), cx, cy + 0.5);
+      } else if (a.type === 'text') {
         ctx.font = fontCss(a);
         ctx.textBaseline = 'top';
         ctx.fillStyle = a.color || '#000000';
@@ -463,15 +548,17 @@ export const PdfEditorTool: React.FC = () => {
         ctx.setLineDash([5, 5]);
         ctx.strokeRect(b.x - m, b.y - m, b.w + 2 * m, b.h + 2 * m);
         ctx.setLineDash([]);
-        const hx = b.x + b.w + m;
-        const hy = b.y + b.h + m;
-        ctx.beginPath();
-        ctx.arc(hx, hy, 9, 0, Math.PI * 2);
-        ctx.fillStyle = '#4F46E5';
-        ctx.fill();
-        ctx.lineWidth = 2.5;
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.stroke();
+        if (a.type !== 'note') {
+          const hx = b.x + b.w + m;
+          const hy = b.y + b.h + m;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 9, 0, Math.PI * 2);
+          ctx.fillStyle = '#4F46E5';
+          ctx.fill();
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.stroke();
+        }
         ctx.restore();
       }
     },
@@ -515,7 +602,11 @@ export const PdfEditorTool: React.FC = () => {
       if (!octx) return;
       octx.clearRect(0, 0, over.width, over.height);
       const s = over.width / pg.W;
-      pg.annots.forEach((a) => paintAnnot(octx, a, s, a === selRef.current));
+      let noteCounter = 0;
+      pg.annots.forEach((a) => {
+        if (a.type === 'note') noteCounter += 1;
+        paintAnnot(octx, a, s, a === selRef.current, a.type === 'note' ? noteCounter : undefined);
+      });
       if (liveRef.current) paintAnnot(octx, liveRef.current, s, false);
       if (!skipBar) {
         placeBar();
@@ -535,34 +626,104 @@ export const PdfEditorTool: React.FC = () => {
     [draw]
   );
 
+  const populateTextLayer = useCallback(
+    (pdfjsLib: any, textLayerEl: HTMLDivElement, textContent: any, viewport: any) => {
+      textLayerEl.innerHTML = '';
+      if (!textContent?.items) return;
+      const fragments = document.createDocumentFragment();
+      const extractedPieces: string[] = [];
+
+      for (const item of textContent.items) {
+        const str = typeof item.str === 'string' ? item.str : '';
+        if (!str) continue;
+        extractedPieces.push(str);
+
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(tx[0]) || 12;
+        const angle = Math.atan2(tx[1], tx[0]);
+
+        const span = document.createElement('span');
+        span.textContent = str;
+        span.style.position = 'absolute';
+        span.style.left = `${tx[4]}px`;
+        span.style.top = `${tx[5] - fontHeight}px`;
+        span.style.fontSize = `${fontHeight}px`;
+        span.style.fontFamily = 'sans-serif';
+        span.style.color = 'transparent';
+        span.style.whiteSpace = 'pre';
+        span.style.transformOrigin = '0% 100%';
+        span.style.lineHeight = '1';
+        if (Math.abs(angle) > 0.01) {
+          span.style.transform = `rotate(${angle}rad)`;
+        }
+        fragments.appendChild(span);
+      }
+
+      textLayerEl.appendChild(fragments);
+      return extractedPieces.join(' ');
+    },
+    []
+  );
+
   const showPage = useCallback(async () => {
     const pg = pagesRef.current[curRef.current];
     const stage = stageRef.current;
     const base = baseCanvasRef.current;
     const over = overCanvasRef.current;
     const box = pageBoxRef.current;
+    const tLayer = textLayerRef.current;
     if (!pg || !stage || !base || !over || !box) return;
     const bctx = base.getContext('2d');
     if (!bctx) return;
 
     const tok = ++renderTokRef.current;
+    try {
+      activeRenderTaskRef.current?.cancel?.();
+    } catch {
+      // ignore cancel errors
+    }
+    activeRenderTaskRef.current = null;
+
+    const isSamePage = lastRenderedPageIdRef.current === pg.id;
+    const prevScrollLeft = isSamePage ? stage.scrollLeft : 0;
+    const prevScrollTop = isSamePage ? stage.scrollTop : 0;
+
     let pdfPage: any = null;
+    const pdfDoc = !pg.blank ? sourceDocsRef.current.get(pg.sourceId) : null;
+
     if (pg.blank) {
-      pg.W = A4[0];
-      pg.H = A4[1];
-    } else if (pdfDocRef.current) {
-      pdfPage = await pdfDocRef.current.getPage(pg.src);
+      pg.W = pg.W || A4_SIZE[0];
+      pg.H = pg.H || A4_SIZE[1];
+    } else if (pdfDoc) {
+      pdfPage = await pdfDoc.getPage(pg.src);
       const v = pdfPage.getViewport({ scale: 1, rotation: (pg.inh + pg.extra) % 360 });
       pg.W = v.width;
       pg.H = v.height;
     }
+
     if (tok !== renderTokRef.current || !pg.W || !pg.H) {
       pdfPage?.cleanup?.();
       return;
     }
 
-    const avail = Math.min(Math.max(240, stage.clientWidth - 32), 920);
-    const cssW = Math.max(220, avail) * zoomRef.current;
+    const maxDesktopW = 1280;
+    const availW = Math.max(220, stage.clientWidth - 20);
+    const availH = Math.max(240, stage.clientHeight - 20);
+    let cssW = Math.min(availW, maxDesktopW);
+    if (fitModeRef.current === 'page') {
+      const byHeight = (availH * pg.W) / pg.H;
+      cssW = Math.min(availW, byHeight);
+      zoomRef.current = Math.max(
+        0.4,
+        Math.min(3, cssW / Math.max(220, Math.min(availW, maxDesktopW)))
+      );
+    } else if (fitModeRef.current === 'width') {
+      cssW = Math.min(availW, maxDesktopW);
+      zoomRef.current = 1;
+    } else {
+      cssW = Math.min(availW, maxDesktopW) * zoomRef.current;
+    }
+    const cssH = (cssW * pg.H) / pg.W;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const sc = Math.min((cssW / pg.W) * dpr, 3);
 
@@ -571,28 +732,116 @@ export const PdfEditorTool: React.FC = () => {
     over.width = base.width;
     over.height = base.height;
     box.style.width = `${cssW}px`;
+    box.style.height = `${cssH}px`;
+
+    if (tLayer) {
+      tLayer.innerHTML = '';
+    }
 
     if (pg.blank) {
       bctx.fillStyle = '#FFFFFF';
       bctx.fillRect(0, 0, base.width, base.height);
+      setCurrentPageText('');
     } else if (pdfPage) {
       try {
-        const v = pdfPage.getViewport({
+        const renderViewport = pdfPage.getViewport({
           scale: base.width / pg.W,
           rotation: (pg.inh + pg.extra) % 360,
         });
-        await pdfPage.render({ canvasContext: bctx, viewport: v }).promise;
+        const renderTask = pdfPage.render({ canvasContext: bctx, viewport: renderViewport });
+        activeRenderTaskRef.current = renderTask;
+        try {
+          await renderTask.promise;
+        } catch (renderErr: unknown) {
+          const errName = (renderErr as { name?: string })?.name;
+          if (errName === 'RenderingCancelledException' || tok !== renderTokRef.current) {
+            return;
+          }
+          throw renderErr;
+        } finally {
+          if (activeRenderTaskRef.current === renderTask) {
+            activeRenderTaskRef.current = null;
+          }
+        }
+
+        if (tok === renderTokRef.current && tLayer) {
+          const pdfjsLib = await loadPdfJs();
+          const cssViewport = pdfPage.getViewport({
+            scale: cssW / pg.W,
+            rotation: (pg.inh + pg.extra) % 360,
+          });
+          const tc = await pdfPage.getTextContent();
+          if (tok === renderTokRef.current && textLayerRef.current) {
+            const plain = populateTextLayer(pdfjsLib, textLayerRef.current, tc, cssViewport) || '';
+            setCurrentPageText(plain);
+            const cacheKey = `${pg.sourceId}:${pg.src}`;
+            if (!pageTextCacheRef.current.has(cacheKey)) {
+              pageTextCacheRef.current.set(cacheKey, plain);
+              setSearchTextsVersion((v) => v + 1);
+            }
+          }
+        }
       } finally {
         pdfPage?.cleanup?.();
       }
     }
 
     if (tok !== renderTokRef.current) return;
+    lastRenderedPageIdRef.current = pg.id;
+    window.requestAnimationFrame(() => {
+      if (!stageRef.current) return;
+      if (isSamePage) {
+        stageRef.current.scrollLeft = prevScrollLeft;
+        stageRef.current.scrollTop = prevScrollTop;
+      } else {
+        stageRef.current.scrollLeft = 0;
+        stageRef.current.scrollTop = 0;
+      }
+    });
     setCurPage(curRef.current);
+    setJumpInput(String(curRef.current + 1));
     setPageCount(pagesRef.current.length);
+    setZoomPct(Math.round(zoomRef.current * 100));
     draw();
     setUiTick((t) => t + 1);
-  }, [draw]);
+  }, [draw, populateTextLayer]);
+
+  const indexAllPagesTextInBackground = useCallback(async (list: PageState[]) => {
+    let totalChars = 0;
+    let sampled = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (!mountedRef.current) return;
+      const pg = list[i];
+      if (pg.blank) continue;
+      const cacheKey = `${pg.sourceId}:${pg.src}`;
+      let txt = pageTextCacheRef.current.get(cacheKey);
+      if (txt === undefined) {
+        const doc = sourceDocsRef.current.get(pg.sourceId);
+        if (!doc) continue;
+        let pdfPage: any = null;
+        try {
+          pdfPage = await doc.getPage(pg.src);
+          const tc = await pdfPage.getTextContent();
+          txt = (tc.items || []).map((it: any) => it.str || '').join(' ');
+          pageTextCacheRef.current.set(cacheKey, txt || '');
+        } catch {
+          txt = '';
+        } finally {
+          pdfPage?.cleanup?.();
+        }
+      }
+      totalChars += (txt || '').trim().length;
+      sampled += 1;
+      if (i % 6 === 5) {
+        setSearchTextsVersion((v) => v + 1);
+        await new Promise((r) => window.setTimeout(r, 0));
+      }
+    }
+    if (mountedRef.current) {
+      setSearchTextsVersion((v) => v + 1);
+      setIsScannedDoc(isLikelyScannedPdf(totalChars, Math.min(sampled, list.length)));
+    }
+  }, []);
 
   const restoreHistory = useCallback(
     (snap: HistorySnapshot) => {
@@ -620,63 +869,78 @@ export const PdfEditorTool: React.FC = () => {
     updHistButtons();
   }, [restoreHistory, updHistButtons]);
 
-  const openTextPrompt = useCallback((x: number, y: number, editing: Annot | null = null) => {
-    setTextModal({
-      open: true,
-      x,
-      y,
-      editing,
-      value: editing?.text || '',
-    });
-  }, []);
+  const openTextOrNoteModal = useCallback(
+    (kind: 'text' | 'note', x: number, y: number, editing: Annot | null = null) => {
+      setTextModal({
+        open: true,
+        kind,
+        x,
+        y,
+        editing,
+        title: editing?.title || '',
+        value: editing?.text || '',
+      });
+    },
+    []
+  );
 
   const buildPageThumbnails = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const tok = ++thumbTokRef.current;
     setLoadingThumbs(true);
     const urls: string[] = [];
     const thumbCanvas = document.createElement('canvas');
     const g = thumbCanvas.getContext('2d', { alpha: false });
     const list = pagesRef.current;
-    for (let i = 0; i < list.length; i++) {
-      if (!thumbsOpenRef.current) break;
-      const pg = list[i];
-      let pdfPage: any = null;
-      try {
-        let W = A4[0];
-        let H = A4[1];
-        if (!pg.blank && pdfDocRef.current) {
-          pdfPage = await pdfDocRef.current.getPage(pg.src);
-          const v = pdfPage.getViewport({ scale: 1, rotation: (pg.inh + pg.extra) % 360 });
-          W = v.width;
-          H = v.height;
-        }
-        const sc = 135 / W;
-        thumbCanvas.width = Math.max(1, Math.round(W * sc));
-        thumbCanvas.height = Math.max(1, Math.round(H * sc));
-        if (g) {
-          g.fillStyle = '#FFFFFF';
-          g.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
-          if (pdfPage) {
-            await pdfPage.render({
-              canvasContext: g,
-              viewport: pdfPage.getViewport({ scale: sc, rotation: (pg.inh + pg.extra) % 360 }),
-            }).promise;
+    try {
+      for (let i = 0; i < list.length; i++) {
+        if (!mountedRef.current || tok !== thumbTokRef.current || !sidebarOpenRef.current) break;
+        const pg = list[i];
+        let pdfPage: any = null;
+        try {
+          let W = pg.W || A4_SIZE[0];
+          let H = pg.H || A4_SIZE[1];
+          const doc = !pg.blank ? sourceDocsRef.current.get(pg.sourceId) : null;
+          if (!pg.blank && doc) {
+            pdfPage = await doc.getPage(pg.src);
+            const v = pdfPage.getViewport({ scale: 1, rotation: (pg.inh + pg.extra) % 360 });
+            W = v.width;
+            H = v.height;
           }
-          pg.annots.forEach((a) => paintAnnot(g, a, sc, false));
+          const sc = 128 / W;
+          thumbCanvas.width = Math.max(1, Math.round(W * sc));
+          thumbCanvas.height = Math.max(1, Math.round(H * sc));
+          if (g) {
+            g.fillStyle = '#FFFFFF';
+            g.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+            if (pdfPage) {
+              await pdfPage.render({
+                canvasContext: g,
+                viewport: pdfPage.getViewport({ scale: sc, rotation: (pg.inh + pg.extra) % 360 }),
+              }).promise;
+            }
+            let nIdx = 0;
+            pg.annots.forEach((a) => {
+              if (a.type === 'note') nIdx += 1;
+              paintAnnot(g, a, sc, false, a.type === 'note' ? nIdx : undefined);
+            });
+          }
+          urls.push(thumbCanvas.toDataURL('image/jpeg', 0.72));
+        } catch {
+          urls.push('');
+        } finally {
+          pdfPage?.cleanup?.();
         }
-        urls.push(thumbCanvas.toDataURL('image/jpeg', 0.72));
-      } catch {
-        urls.push('');
-      } finally {
-        pdfPage?.cleanup?.();
+        if (i % 2 === 1) await new Promise((r) => window.setTimeout(r, 0));
       }
-      if (i % 2 === 1) {
-        await new Promise((r) => window.setTimeout(r, 0));
+    } finally {
+      thumbCanvas.width = 0;
+      thumbCanvas.height = 0;
+      if (mountedRef.current && tok === thumbTokRef.current) {
+        setPageThumbs(urls);
+        setLoadingThumbs(false);
       }
     }
-    thumbCanvas.width = 0;
-    thumbCanvas.height = 0;
-    setPageThumbs(urls);
-    setLoadingThumbs(false);
   }, [paintAnnot]);
 
   const selectTool = useCallback(
@@ -699,70 +963,178 @@ export const PdfEditorTool: React.FC = () => {
 
   const handleFileUpload = async (file: File | undefined) => {
     if (!file) return;
-    setStatusMsg('جاري فتح الملف...');
+    setOpenError(null);
+    setLoadingMsg('جاري فتح المستند وتجهيز المحرك المحلي...');
     try {
       const pdfjsLib = await loadPdfJs();
-      await pdfDocRef.current?.destroy?.();
-      pdfDocRef.current = null;
+      if (!mountedRef.current) return;
+      await cleanupAllDocs();
+
       const bytes = new Uint8Array(await file.arrayBuffer());
+      if (!mountedRef.current) return;
       const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+      if (!mountedRef.current) {
+        await doc.destroy?.();
+        return;
+      }
+
+      const sourceId = createEditorUid('src');
+      sourcesBytesRef.current.set(sourceId, bytes);
+      sourceSizesRef.current.set(sourceId, bytes.byteLength);
+      sourcePageCountsRef.current.set(sourceId, doc.numPages);
+      sourceDocsRef.current.set(sourceId, doc);
+
       const loadedPages: PageState[] = [];
       for (let i = 1; i <= doc.numPages; i++) {
+        if (!mountedRef.current) return;
         const p = await doc.getPage(i);
-        loadedPages.push({ src: i, inh: p.rotate || 0, extra: 0, annots: [] });
+        loadedPages.push({
+          id: createEditorUid('pg'),
+          sourceId,
+          src: i,
+          inh: p.rotate || 0,
+          extra: 0,
+          annots: [],
+        });
         p.cleanup?.();
+        if (i % 25 === 0) await new Promise((r) => window.setTimeout(r, 0));
       }
-      srcBytesRef.current = bytes;
-      pdfDocRef.current = doc;
+
+      const baseName = file.name.replace(/\.pdf$/i, '') || 'document';
       pagesRef.current = loadedPages;
       curRef.current = 0;
       histRef.current = [];
       futRef.current = [];
       selRef.current = null;
       zoomRef.current = 1;
+      fitModeRef.current = 'width';
+      setFitMode('width');
       setZoomPct(100);
-      setFname(file.name.replace(/\.pdf$/i, '') || 'document');
-      setStatusMsg('');
+      setFname(baseName);
+      setExportName(`${baseName}-edited`);
+      setSelectedPageIds(new Set());
+      setIsScannedDoc(false);
+      setLoadingMsg('');
       setHasDoc(true);
       updHistButtons();
       toolRef.current = 'select';
       setActiveTool('select');
-      window.setTimeout(() => void showPage(), 20);
+
+      if (showPageTimerRef.current !== null) window.clearTimeout(showPageTimerRef.current);
+      showPageTimerRef.current = window.setTimeout(() => {
+        showPageTimerRef.current = null;
+        if (mountedRef.current) void showPage();
+      }, 25);
+
       void buildPageThumbnails();
-    } catch {
-      setStatusMsg('تعذر فتح الملف، قد يكون محميًا بكلمة سر أو تالفًا');
+      void indexAllPagesTextInBackground(loadedPages);
+    } catch (err) {
+      if (mountedRef.current) {
+        setLoadingMsg('');
+        setOpenError(classifyPdfOpenError(err));
+      }
+    }
+  };
+
+  const handleImportMergePdf = async (file: File | undefined) => {
+    if (!file || !hasDoc) return;
+    try {
+      const pdfjsLib = await loadPdfJs();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+      if (!mountedRef.current) {
+        await doc.destroy?.();
+        return;
+      }
+      const sourceId = createEditorUid('src');
+      sourcesBytesRef.current.set(sourceId, bytes);
+      sourceSizesRef.current.set(sourceId, bytes.byteLength);
+      sourcePageCountsRef.current.set(sourceId, doc.numPages);
+      sourceDocsRef.current.set(sourceId, doc);
+
+      const newPages: PageState[] = [];
+      for (let i = 1; i <= doc.numPages; i++) {
+        const p = await doc.getPage(i);
+        newPages.push({
+          id: createEditorUid('pg'),
+          sourceId,
+          src: i,
+          inh: p.rotate || 0,
+          extra: 0,
+          annots: [],
+        });
+        p.cleanup?.();
+      }
+
+      commit();
+      pagesRef.current.splice(curRef.current + 1, 0, ...newPages);
+      curRef.current += 1;
+      selRef.current = null;
+      showToast(`تمت إضافة ${newPages.length} صفحة بنجاح`);
+      await showPage();
+      void buildPageThumbnails();
+      void indexAllPagesTextInBackground(pagesRef.current);
+    } catch (err) {
+      showToast(classifyPdfOpenError(err));
     }
   };
 
   const handleNewBlankDoc = async () => {
-    setStatusMsg('جاري إنشاء مستند فاضي...');
+    setOpenError(null);
+    setLoadingMsg('جاري إنشاء مستند A4 فاضي...');
     try {
       const [PDFLib, pdfjsLib] = await Promise.all([loadPdfLib(), loadPdfJs()]);
-      await pdfDocRef.current?.destroy?.();
-      pdfDocRef.current = null;
+      if (!mountedRef.current) return;
+      await cleanupAllDocs();
+
       const d = await PDFLib.PDFDocument.create();
-      d.addPage(A4);
+      d.addPage(A4_SIZE);
       const bytes = new Uint8Array(await d.save());
+      if (!mountedRef.current) return;
       const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
-      srcBytesRef.current = bytes;
-      pdfDocRef.current = doc;
-      pagesRef.current = [{ src: 1, inh: 0, extra: 0, annots: [] }];
+      if (!mountedRef.current) {
+        await doc.destroy?.();
+        return;
+      }
+
+      const sourceId = createEditorUid('src');
+      sourcesBytesRef.current.set(sourceId, bytes);
+      sourceSizesRef.current.set(sourceId, bytes.byteLength);
+      sourcePageCountsRef.current.set(sourceId, 1);
+      sourceDocsRef.current.set(sourceId, doc);
+
+      pagesRef.current = [
+        { id: createEditorUid('pg'), sourceId, src: 1, inh: 0, extra: 0, blank: true, W: A4_SIZE[0], H: A4_SIZE[1], annots: [] },
+      ];
       curRef.current = 0;
       histRef.current = [];
       futRef.current = [];
       selRef.current = null;
       zoomRef.current = 1;
+      fitModeRef.current = 'width';
+      setFitMode('width');
       setZoomPct(100);
       setFname('document');
-      setStatusMsg('');
+      setExportName('document-edited');
+      setSelectedPageIds(new Set());
+      setIsScannedDoc(false);
+      setLoadingMsg('');
       setHasDoc(true);
       updHistButtons();
       toolRef.current = 'select';
       setActiveTool('select');
-      window.setTimeout(() => void showPage(), 20);
+
+      if (showPageTimerRef.current !== null) window.clearTimeout(showPageTimerRef.current);
+      showPageTimerRef.current = window.setTimeout(() => {
+        showPageTimerRef.current = null;
+        if (mountedRef.current) void showPage();
+      }, 25);
       void buildPageThumbnails();
     } catch {
-      setStatusMsg('تعذر تهيئة محرر PDF حاليًا');
+      if (mountedRef.current) {
+        setLoadingMsg('');
+        setOpenError('تعذر تهيئة محرر PDF حاليًا.');
+      }
     }
   };
 
@@ -784,6 +1156,7 @@ export const PdfEditorTool: React.FC = () => {
     if (!sel || !pg) return;
     commit();
     const copy = cloneAnnot(sel);
+    copy.id = createEditorUid('an');
     if (copy.pts) {
       copy.pts = copy.pts.map((p) => [p[0] + 16, p[1] + 16]);
     } else {
@@ -813,7 +1186,7 @@ export const PdfEditorTool: React.FC = () => {
   useEffect(() => {
     if (!hasDoc) return;
     const onResize = () => {
-      if (pdfDocRef.current) void showPage();
+      if (pagesRef.current.length) void showPage();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -839,7 +1212,7 @@ export const PdfEditorTool: React.FC = () => {
     const over = overCanvasRef.current!;
     const r = over.getBoundingClientRect();
     const pg = pagesRef.current[curRef.current];
-    const f = (pg.W || A4[0]) / r.width;
+    const f = (pg.W || A4_SIZE[0]) / r.width;
     return [(e.clientX - r.left) * f, (e.clientY - r.top) * f];
   };
 
@@ -860,6 +1233,7 @@ export const PdfEditorTool: React.FC = () => {
   };
 
   const onResizeHandle = (a: Annot, x: number, y: number): boolean => {
+    if (a.type === 'note') return false;
     const over = overCanvasRef.current;
     const pg = pagesRef.current[curRef.current];
     if (!over || !pg || !pg.W) return false;
@@ -909,13 +1283,21 @@ export const PdfEditorTool: React.FC = () => {
     }
 
     if (t === 'pen') {
-      liveRef.current = { type: 'path', pts: [[x, y]], color: P.color, width: P.width, alpha: P.alpha };
+      liveRef.current = {
+        id: createEditorUid('an'),
+        type: 'path',
+        pts: [[x, y]],
+        color: P.color,
+        width: P.width,
+        alpha: P.alpha,
+      };
       over?.setPointerCapture(e.pointerId);
       draw();
     } else if (t === 'hl') {
       const hc = P.color === '#000000' ? '#FFD400' : P.color;
       if (P.hlm === 'free') {
         liveRef.current = {
+          id: createEditorUid('an'),
           type: 'path',
           pts: [[x, y]],
           color: hc,
@@ -925,6 +1307,7 @@ export const PdfEditorTool: React.FC = () => {
         };
       } else {
         liveRef.current = {
+          id: createEditorUid('an'),
           type: 'rect',
           x,
           y,
@@ -942,6 +1325,7 @@ export const PdfEditorTool: React.FC = () => {
       over?.setPointerCapture(e.pointerId);
     } else if (t === 'erase') {
       liveRef.current = {
+        id: createEditorUid('an'),
         type: 'rect',
         x,
         y,
@@ -960,6 +1344,7 @@ export const PdfEditorTool: React.FC = () => {
       const s = P.shape;
       if (s === 'line' || s === 'arrow') {
         liveRef.current = {
+          id: createEditorUid('an'),
           type: s,
           pts: [
             [x, y],
@@ -971,6 +1356,7 @@ export const PdfEditorTool: React.FC = () => {
         };
       } else {
         liveRef.current = {
+          id: createEditorUid('an'),
           type: s,
           x,
           y,
@@ -986,7 +1372,9 @@ export const PdfEditorTool: React.FC = () => {
       }
       over?.setPointerCapture(e.pointerId);
     } else if (t === 'text') {
-      openTextPrompt(x, y, null);
+      openTextOrNoteModal('text', x, y, null);
+    } else if (t === 'note') {
+      openTextOrNoteModal('note', x, y, null);
     }
   };
 
@@ -1096,20 +1484,12 @@ export const PdfEditorTool: React.FC = () => {
       hasInk: false,
       bounds: { x1: 1e9, y1: 1e9, x2: -1e9, y2: -1e9 },
     };
-  }, [signModalOpen]);
-
-  useEffect(() => {
-    const cv = sigCanvasRef.current;
-    if (!cv || !signModalOpen) return;
-    const ctx = cv.getContext('2d');
-    if (ctx) ctx.strokeStyle = signInk;
-  }, [signInk, signModalOpen]);
+  }, [signModalOpen, signInk]);
 
   const clearSignature = () => {
     const cv = sigCanvasRef.current;
     if (!cv) return;
-    const ctx = cv.getContext('2d');
-    ctx?.clearRect(0, 0, cv.width, cv.height);
+    cv.getContext('2d')?.clearRect(0, 0, cv.width, cv.height);
     sigStateRef.current = {
       drawing: false,
       hasInk: false,
@@ -1128,25 +1508,35 @@ export const PdfEditorTool: React.FC = () => {
     const b = st.bounds;
     const pad = 10;
     const t = document.createElement('canvas');
-    t.width = Math.max(10, Math.round(b.x2 - b.x1 + pad * 2));
-    t.height = Math.max(10, Math.round(b.y2 - b.y1 + pad * 2));
-    const tctx = t.getContext('2d');
-    tctx?.drawImage(cv, b.x1 - pad, b.y1 - pad, t.width, t.height, 0, 0, t.width, t.height);
-    const dataUrl = t.toDataURL('image/png');
+    const tW = Math.max(10, Math.round(b.x2 - b.x1 + pad * 2));
+    const tH = Math.max(10, Math.round(b.y2 - b.y1 + pad * 2));
+    t.width = tW;
+    t.height = tH;
+    let dataUrl = '';
+    try {
+      const tctx = t.getContext('2d');
+      tctx?.drawImage(cv, b.x1 - pad, b.y1 - pad, tW, tH, 0, 0, tW, tH);
+      dataUrl = t.toDataURL('image/png');
+    } finally {
+      t.width = 0;
+      t.height = 0;
+    }
     setSignModalOpen(false);
 
     const img = new Image();
     img.onload = () => {
+      if (!mountedRef.current || !pagesRef.current.length) return;
       commit();
       const pg = pagesRef.current[curRef.current];
       const w = 180;
-      const h = (w * t.height) / t.width;
+      const h = (w * tH) / tW;
       const annot: Annot = {
+        id: createEditorUid('an'),
         type: 'img',
         el: img,
         src: dataUrl,
-        x: ((pg.W || A4[0]) - w) / 2,
-        y: ((pg.H || A4[1]) - h) / 2,
+        x: ((pg.W || A4_SIZE[0]) - w) / 2,
+        y: ((pg.H || A4_SIZE[1]) - h) / 2,
         w,
         h,
       };
@@ -1165,45 +1555,62 @@ export const PdfEditorTool: React.FC = () => {
       selectTool('select');
       return;
     }
-    const fr = new FileReader();
-    fr.onload = () => {
-      const el = new Image();
-      el.onload = () => {
-        const cv = document.createElement('canvas');
-        const m = Math.min(1, 1600 / Math.max(el.naturalWidth, el.naturalHeight));
-        cv.width = Math.max(1, Math.round(el.naturalWidth * m));
-        cv.height = Math.max(1, Math.round(el.naturalHeight * m));
-        cv.getContext('2d')?.drawImage(el, 0, 0, cv.width, cv.height);
-        const pngUrl = cv.toDataURL('image/png');
-        const el2 = new Image();
-        el2.onload = () => {
-          commit();
-          const pg = pagesRef.current[curRef.current];
-          const pw = pg.W || A4[0];
-          const ph = pg.H || A4[1];
-          const w = Math.min(pw * 0.6, 300);
-          const h = (w * cv.height) / cv.width;
-          const annot: Annot = {
-            type: 'img',
-            el: el2,
-            src: pngUrl,
-            x: (pw - w) / 2,
-            y: (ph - h) / 2,
-            w,
-            h,
-          };
-          pg.annots.push(annot);
-          toolRef.current = 'select';
-          setActiveTool('select');
-          selRef.current = annot;
-          draw();
-          setUiTick((v) => v + 1);
+    const objUrl = URL.createObjectURL(file);
+    const el = new Image();
+    el.onload = () => {
+      URL.revokeObjectURL(objUrl);
+      if (!mountedRef.current) return;
+      const cv = document.createElement('canvas');
+      const m = Math.min(1, 1600 / Math.max(el.naturalWidth, el.naturalHeight));
+      const cW = Math.max(1, Math.round(el.naturalWidth * m));
+      const cH = Math.max(1, Math.round(el.naturalHeight * m));
+      cv.width = cW;
+      cv.height = cH;
+      let pngUrl = '';
+      try {
+        cv.getContext('2d')?.drawImage(el, 0, 0, cW, cH);
+        pngUrl = cv.toDataURL('image/png');
+      } finally {
+        cv.width = 0;
+        cv.height = 0;
+        el.src = '';
+      }
+      const el2 = new Image();
+      el2.onload = () => {
+        if (!mountedRef.current || !pagesRef.current.length) return;
+        commit();
+        const pg = pagesRef.current[curRef.current];
+        const pw = pg.W || A4_SIZE[0];
+        const ph = pg.H || A4_SIZE[1];
+        const w = Math.min(pw * 0.6, 300);
+        const h = (w * cH) / cW;
+        const annot: Annot = {
+          id: createEditorUid('an'),
+          type: 'img',
+          el: el2,
+          src: pngUrl,
+          x: (pw - w) / 2,
+          y: (ph - h) / 2,
+          w,
+          h,
         };
-        el2.src = pngUrl;
+        pg.annots.push(annot);
+        toolRef.current = 'select';
+        setActiveTool('select');
+        selRef.current = annot;
+        draw();
+        setUiTick((v) => v + 1);
       };
-      el.src = String(fr.result);
+      el2.src = pngUrl;
     };
-    fr.readAsDataURL(file);
+    el.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      if (mountedRef.current) {
+        showToast('تعذرت قراءة الصورة المحددة');
+        selectTool('select');
+      }
+    };
+    el.src = objUrl;
   };
 
   useEffect(() => {
@@ -1231,14 +1638,7 @@ export const PdfEditorTool: React.FC = () => {
   const openColorPicker = (initColor: string, onDone: (hex: string) => void) => {
     const rgb = hexToRgb(initColor) || [0, 0, 0];
     const [h, s, v] = rgbToHsv(...rgb);
-    setPickerModal({
-      open: true,
-      h,
-      s,
-      v,
-      hex: rgbToHex(...rgb),
-      onDone,
-    });
+    setPickerModal({ open: true, h, s, v, hex: rgbToHex(...rgb), onDone });
   };
 
   const rememberRecentColor = (hex: string) => {
@@ -1248,143 +1648,313 @@ export const PdfEditorTool: React.FC = () => {
       try {
         localStorage.setItem('crovoRecent', JSON.stringify(next));
       } catch {
-        // ignore storage failures
+        // ignore storage errors
       }
     }
   };
 
-  const handleSavePdf = async () => {
-    if (!srcBytesRef.current || isSaving) return;
+  const renderRasterOverlayForExport = useCallback(
+    async (
+      pg: PageState,
+      rasterAnnots: Annot[],
+      dims: { W: number; H: number; totalRotation: number }
+    ): Promise<Uint8Array | null> => {
+      const S = Math.min(3, 3600 / Math.max(dims.W, dims.H));
+      const cv = document.createElement('canvas');
+      const un = document.createElement('canvas');
+      try {
+        cv.width = Math.max(1, Math.round(dims.W * S));
+        cv.height = Math.max(1, Math.round(dims.H * S));
+        const c = cv.getContext('2d');
+        if (c) {
+          let noteIdx = 0;
+          rasterAnnots.forEach((a) => {
+            if (a.type === 'note') noteIdx += 1;
+            paintAnnot(c, a, S, false, a.type === 'note' ? noteIdx : undefined);
+          });
+        }
+        const rot = dims.totalRotation % 360;
+        const sw = rot % 180 ? cv.height : cv.width;
+        const sh = rot % 180 ? cv.width : cv.height;
+        un.width = sw;
+        un.height = sh;
+        const u = un.getContext('2d');
+        if (u) {
+          u.translate(sw / 2, sh / 2);
+          u.rotate((-rot * Math.PI) / 180);
+          u.drawImage(cv, -cv.width / 2, -cv.height / 2);
+        }
+        return dataUrlToBytes(un.toDataURL('image/png'));
+      } finally {
+        cv.width = 0;
+        cv.height = 0;
+        un.width = 0;
+        un.height = 0;
+      }
+    },
+    [paintAnnot]
+  );
+
+  const resolvePageDimsForExport = useCallback(async (pg: PageState) => {
+    if (pg.blank) return { W: pg.W || A4_SIZE[0], H: pg.H || A4_SIZE[1], totalRotation: 0 };
+    const doc = sourceDocsRef.current.get(pg.sourceId);
+    if (doc) {
+      const p = await doc.getPage(pg.src);
+      const totalRot = (pg.inh + pg.extra) % 360;
+      const v = p.getViewport({ scale: 1, rotation: totalRot });
+      pg.W = v.width;
+      pg.H = v.height;
+      p.cleanup?.();
+      return { W: v.width, H: v.height, totalRotation: totalRot };
+    }
+    return { W: pg.W || A4_SIZE[0], H: pg.H || A4_SIZE[1], totalRotation: (pg.inh + pg.extra) % 360 };
+  }, []);
+
+  const runExportPages = async (pagesToExport: PageState[], outputNameBase: string) => {
+    if (isSaving || pagesToExport.length === 0) return;
     setIsSaving(true);
-    setSaveLabel('جاري التصدير...');
+    setSaveProgress(10);
+    setExportError(null);
     try {
       const PDFLib = await loadPdfLib();
-      const src = await PDFLib.PDFDocument.load(srcBytesRef.current, { ignoreEncryption: true });
-      const out = await PDFLib.PDFDocument.create();
-
-      for (let i = 0; i < pagesRef.current.length; i++) {
-        const pg = pagesRef.current[i];
-        setSaveLabel(`${i + 1}/${pagesRef.current.length}`);
-        let page: any;
-        if (pg.blank) {
-          page = out.addPage(A4);
-        } else {
-          [page] = await out.copyPages(src, [pg.src - 1]);
-          out.addPage(page);
-        }
-        if (pg.extra) {
-          page.setRotation(PDFLib.degrees((page.getRotation().angle + pg.extra) % 360));
-        }
-
-        if (pg.annots.length > 0) {
-          if (!pg.W || !pg.H) {
-            if (pg.blank) {
-              pg.W = A4[0];
-              pg.H = A4[1];
-            } else if (pdfDocRef.current) {
-              const p = await pdfDocRef.current.getPage(pg.src);
-              const v = p.getViewport({ scale: 1, rotation: (pg.inh + pg.extra) % 360 });
-              pg.W = v.width;
-              pg.H = v.height;
-              p.cleanup?.();
-            }
+      if (!mountedRef.current) return;
+      const outBytes = await buildHybridExportPdf({
+        PDFLib,
+        sources: sourcesBytesRef.current,
+        pages: pagesToExport,
+        resolvePageDimensions: resolvePageDimsForExport,
+        renderRasterOverlay: renderRasterOverlayForExport,
+        onProgress: (cur, tot) => {
+          if (mountedRef.current) {
+            setSaveProgress(Math.round(15 + (cur / Math.max(1, tot)) * 80));
           }
-          const W = pg.W || A4[0];
-          const H = pg.H || A4[1];
-          const S = Math.min(3.5, 4200 / Math.max(W, H));
-          const total = pg.blank ? 0 : (pg.inh + pg.extra) % 360;
-
-          const cv = document.createElement('canvas');
-          cv.width = Math.round(W * S);
-          cv.height = Math.round(H * S);
-          const c = cv.getContext('2d');
-          if (c) {
-            pg.annots.forEach((a) => paintAnnot(c, a, S, false));
-          }
-
-          const un = document.createElement('canvas');
-          const sw = total % 180 ? cv.height : cv.width;
-          const sh = total % 180 ? cv.width : cv.height;
-          un.width = sw;
-          un.height = sh;
-          const u = un.getContext('2d');
-          if (u) {
-            u.translate(sw / 2, sh / 2);
-            u.rotate((-total * Math.PI) / 180);
-            u.drawImage(cv, -cv.width / 2, -cv.height / 2);
-          }
-          const png = await out.embedPng(dataUrlToBytes(un.toDataURL('image/png')));
-          cv.width = 0;
-          cv.height = 0;
-          un.width = 0;
-          un.height = 0;
-          const mb = page.getMediaBox();
-          page.drawImage(png, { x: mb.x, y: mb.y, width: mb.width, height: mb.height });
-        }
-      }
-
-      const data = await out.save();
-      const blob = new Blob([data.slice().buffer], { type: 'application/pdf' });
+        },
+        isCancelled: () => !mountedRef.current,
+      });
+      if (!mountedRef.current) return;
+      setSaveProgress(100);
+      const blob = new Blob([outBytes.slice().buffer], { type: 'application/pdf' });
       if (outUrlRef.current) URL.revokeObjectURL(outUrlRef.current);
       const url = URL.createObjectURL(blob);
       outUrlRef.current = url;
+      const safeName = (outputNameBase.trim() || `${fname}-edited`).replace(/\.pdf$/i, '') + '.pdf';
+      setExportModalOpen(false);
       setSaveResult({
         url,
-        info: `${pagesRef.current.length} صفحة · ${formatBytesAr(blob.size)}`,
-        filename: `${fname}-edited.pdf`,
+        info: `${pagesToExport.length} صفحة · ${formatBytesAr(blob.size)}`,
+        filename: safeName,
       });
-    } catch {
-      showToast('حدث خطأ أثناء حفظ المستند');
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : 'حدث خطأ أثناء تصدير مستند PDF.';
+        setExportError(msg);
+        showToast(msg);
+      }
     } finally {
-      setIsSaving(false);
-      setSaveLabel('حفظ وتصدير');
+      if (mountedRef.current) {
+        setIsSaving(false);
+        setSaveProgress(0);
+      }
     }
   };
 
-  const handlePageAction = async (action: 'rot' | 'dup' | 'mvL' | 'mvR' | 'blank' | 'del') => {
+  const handleConfirmExport = () => {
+    setExportError(null);
+    let targetPages = pagesRef.current;
+    if (exportScope === 'custom') {
+      try {
+        targetPages = filterPagesByRange(pagesRef.current, exportRangeSpec);
+      } catch (err) {
+        setExportError(err instanceof Error ? err.message : 'نطاق الصفحات غير صحيح.');
+        return;
+      }
+    }
+    void runExportPages(targetPages, exportName);
+  };
+
+  const handleExtractSelectedPages = () => {
+    const selected = pagesRef.current.filter((p) => selectedPageIds.has(p.id));
+    if (selected.length === 0) return;
+    void runExportPages(selected, `${fname}-extracted`);
+  };
+
+  const handlePageAction = async (action: 'rot' | 'dup' | 'mvUp' | 'mvDown' | 'blank' | 'del', targetIndex?: number) => {
     const list = pagesRef.current;
-    const pg = list[curRef.current];
+    const idx = targetIndex ?? curRef.current;
+    const pg = list[idx];
     if (!pg) return;
 
     if (action === 'rot') {
       if (pg.annots.length > 0) {
-        showToast('دوّر الصفحة قبل إضافة أي عناصر عليها');
+        showToast('لتفادي انزياح التعليقات، دوّر الصفحة قبل إضافة عناصر عليها');
         return;
       }
       commit();
       pg.extra = (pg.extra + 90) % 360;
+      pg.W = undefined;
+      pg.H = undefined;
     } else if (action === 'dup') {
       commit();
-      list.splice(curRef.current + 1, 0, { ...pg, annots: pg.annots.map(cloneAnnot) });
-      curRef.current++;
-    } else if (action === 'mvL') {
-      if (curRef.current < 1) return;
+      list.splice(idx + 1, 0, {
+        ...pg,
+        id: createEditorUid('pg'),
+        annots: pg.annots.map((a) => ({ ...cloneAnnot(a), id: createEditorUid('an') })),
+      });
+      curRef.current = idx + 1;
+    } else if (action === 'mvUp') {
+      if (idx < 1) return;
       commit();
-      [list[curRef.current - 1], list[curRef.current]] = [list[curRef.current], list[curRef.current - 1]];
-      curRef.current--;
-    } else if (action === 'mvR') {
-      if (curRef.current > list.length - 2) return;
+      [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+      if (curRef.current === idx) curRef.current = idx - 1;
+      else if (curRef.current === idx - 1) curRef.current = idx;
+    } else if (action === 'mvDown') {
+      if (idx > list.length - 2) return;
       commit();
-      [list[curRef.current + 1], list[curRef.current]] = [list[curRef.current], list[curRef.current + 1]];
-      curRef.current++;
+      [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
+      if (curRef.current === idx) curRef.current = idx + 1;
+      else if (curRef.current === idx + 1) curRef.current = idx;
     } else if (action === 'blank') {
       commit();
-      list.splice(curRef.current + 1, 0, { src: 1, blank: true, inh: 0, extra: 0, annots: [] });
-      curRef.current++;
+      list.splice(idx + 1, 0, {
+        id: createEditorUid('pg'),
+        sourceId: 'blank',
+        src: 1,
+        blank: true,
+        W: A4_SIZE[0],
+        H: A4_SIZE[1],
+        inh: 0,
+        extra: 0,
+        annots: [],
+      });
+      curRef.current = idx + 1;
     } else if (action === 'del') {
       if (list.length < 2) {
         showToast('لا يمكن حذف الصفحة الوحيدة');
         return;
       }
       commit();
-      list.splice(curRef.current, 1);
+      list.splice(idx, 1);
       curRef.current = Math.min(curRef.current, list.length - 1);
     }
 
     selRef.current = null;
     await showPage();
-    await buildPageThumbnails();
+    void buildPageThumbnails();
   };
+
+  const handleReorderDrop = async (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0) return;
+    const list = pagesRef.current;
+    if (fromIdx >= list.length || toIdx >= list.length) return;
+    commit();
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    if (curRef.current === fromIdx) curRef.current = toIdx;
+    selRef.current = null;
+    setDraggedPageIdx(null);
+    await showPage();
+    void buildPageThumbnails();
+  };
+
+  const handleBatchRotate = async () => {
+    if (selectedPageIds.size === 0) return;
+    const list = pagesRef.current;
+    const targets = list.filter((p) => selectedPageIds.has(p.id));
+    const skipped = targets.filter((p) => p.annots.length > 0).length;
+    if (skipped === targets.length) {
+      showToast('دوّر الصفحات قبل إضافة عناصر عليها');
+      return;
+    }
+    commit();
+    for (const p of targets) {
+      if (p.annots.length === 0) {
+        p.extra = (p.extra + 90) % 360;
+        p.W = undefined;
+        p.H = undefined;
+      }
+    }
+    if (skipped > 0) showToast(`تم تدوير الصفحات بدون عناصر (${skipped} صفحة لم تُدوّر)`);
+    selRef.current = null;
+    await showPage();
+    void buildPageThumbnails();
+  };
+
+  const handleBatchDeleteConfirmed = async () => {
+    setBatchDeleteConfirmOpen(false);
+    const list = pagesRef.current;
+    const remaining = list.filter((p) => !selectedPageIds.has(p.id));
+    if (remaining.length === 0) {
+      showToast('يجب الإبقاء على صفحة واحدة على الأقل في المستند');
+      return;
+    }
+    commit();
+    pagesRef.current = remaining;
+    curRef.current = Math.min(curRef.current, remaining.length - 1);
+    setSelectedPageIds(new Set());
+    selRef.current = null;
+    await showPage();
+    void buildPageThumbnails();
+  };
+
+  const togglePageSelection = (pageId: string) => {
+    setSelectedPageIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pageId)) next.delete(pageId);
+      else next.add(pageId);
+      return next;
+    });
+  };
+
+  // Search computation from cached page text
+  const searchResults = useMemo(() => {
+    void searchTextsVersion;
+    const texts = pagesRef.current.map((pg) =>
+      pg.blank ? '' : pageTextCacheRef.current.get(`${pg.sourceId}:${pg.src}`) || ''
+    );
+    return searchCachedPages(texts, searchQuery);
+  }, [searchQuery, searchTextsVersion, pageCount]);
+
+  useEffect(() => {
+    setActiveHitCursor(0);
+  }, [searchQuery]);
+
+  const jumpToSearchHit = (cursor: number) => {
+    if (searchResults.hits.length === 0) return;
+    const wrapped = (cursor + searchResults.hits.length) % searchResults.hits.length;
+    setActiveHitCursor(wrapped);
+    const hit = searchResults.hits[wrapped];
+    curRef.current = hit.pageIndex;
+    selRef.current = null;
+    void showPage();
+  };
+
+  // All sticky notes across pages
+  const allNotes = useMemo(() => {
+    const out: Array<{ pageIndex: number; annot: Annot; indexInPage: number }> = [];
+    pagesRef.current.forEach((pg, pageIndex) => {
+      let n = 0;
+      pg.annots.forEach((annot) => {
+        if (annot.type === 'note') {
+          n += 1;
+          out.push({ pageIndex, annot, indexInPage: n });
+        }
+      });
+    });
+    return out;
+  }, [pageCount, curPage, activeTool, canUndo]);
+
+  const estimatedBytes = useMemo(() => {
+    if (!hasDoc) return 0;
+    let target = pagesRef.current;
+    if (exportScope === 'custom') {
+      try {
+        target = filterPagesByRange(pagesRef.current, exportRangeSpec);
+      } catch {
+        target = pagesRef.current;
+      }
+    }
+    return estimateEditedPdfBytes(sourceSizesRef.current, target, sourcePageCountsRef.current);
+  }, [hasDoc, exportModalOpen, exportScope, exportRangeSpec, pageCount, canUndo]);
 
   const sel = selRef.current;
   const P = propsRef.current;
@@ -1396,6 +1966,8 @@ export const PdfEditorTool: React.FC = () => {
       : sel.type
     : activeTool === 'text'
     ? 'text'
+    : activeTool === 'note'
+    ? 'note'
     : activeTool === 'pen'
     ? 'path'
     : activeTool === 'hl'
@@ -1411,7 +1983,7 @@ export const PdfEditorTool: React.FC = () => {
   const isHlProp = activeKind === 'hl';
   const showPropsPanel = sel
     ? !(sel.type === 'img' || sel.erase)
-    : ['text', 'pen', 'hl', 'shape'].includes(activeTool);
+    : ['text', 'note', 'pen', 'hl', 'shape'].includes(activeTool);
 
   const currentColor = sel
     ? sel.hl
@@ -1419,6 +1991,8 @@ export const PdfEditorTool: React.FC = () => {
       : sel.color || '#000000'
     : activeTool === 'hl' && P.color === '#000000'
     ? '#FFD400'
+    : activeTool === 'note' && P.color === '#000000'
+    ? '#F59E0B'
     : P.color;
 
   const currentSizeVal = sel
@@ -1434,8 +2008,675 @@ export const PdfEditorTool: React.FC = () => {
   const currentBold = Boolean(sel && sel.type === 'text' ? sel.bold : P.bold);
   const allSwatches = Array.from(new Set([...PRESET_COLORS, ...recentColors]));
 
+  const handleZoomTo = (nextZoom: number, nextFit: FitMode = 'custom') => {
+    fitModeRef.current = nextFit;
+    setFitMode(nextFit);
+    zoomRef.current = Math.max(0.45, Math.min(4, nextZoom));
+    setZoomPct(Math.round(zoomRef.current * 100));
+    void showPage();
+  };
+
+  const renderPropertiesControls = () => (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">اللون</span>
+        <div dir="ltr" className="flex items-center gap-1.5 flex-wrap flex-1">
+          {allSwatches.map((c) => {
+            const isOn = currentColor.toLowerCase() === c.toLowerCase();
+            return (
+              <button
+                key={`c-${c}`}
+                type="button"
+                aria-label={`لون ${c}`}
+                onClick={() => {
+                  if (selRef.current) {
+                    commit0();
+                    if (selRef.current.hl) selRef.current.fill = c;
+                    else selRef.current.color = c;
+                    draw();
+                  } else {
+                    propsRef.current.color = c;
+                  }
+                  setUiTick((v) => v + 1);
+                }}
+                style={{ background: c }}
+                className={`w-7 h-7 rounded-full border border-slate-300 cursor-pointer ${
+                  isOn ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
+                }`}
+              />
+            );
+          })}
+          <button
+            type="button"
+            title="لون مخصص"
+            aria-label="اختيار لون مخصص"
+            onClick={() =>
+              openColorPicker(currentColor, (c) => {
+                rememberRecentColor(c);
+                if (selRef.current) {
+                  commit0();
+                  if (selRef.current.hl) selRef.current.fill = c;
+                  else selRef.current.color = c;
+                  draw();
+                } else {
+                  propsRef.current.color = c;
+                }
+                setUiTick((v) => v + 1);
+              })
+            }
+            className="w-7 h-7 rounded-full border border-slate-300 bg-gradient-to-tr from-rose-500 via-amber-400 to-indigo-600 flex items-center justify-center cursor-pointer"
+          >
+            <span className="w-2.5 h-2.5 rounded-full bg-white" />
+          </button>
+        </div>
+      </div>
+
+      {isShapeProp && !isLineProp && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">التعبئة</span>
+          <div dir="ltr" className="flex items-center gap-1.5 flex-wrap flex-1">
+            <button
+              type="button"
+              title="بدون تعبئة"
+              aria-label="بدون تعبئة"
+              onClick={() => {
+                if (selRef.current) {
+                  commit0();
+                  selRef.current.fill = null;
+                  draw();
+                } else {
+                  propsRef.current.fill = null;
+                }
+                setUiTick((v) => v + 1);
+              }}
+              className={`w-7 h-7 rounded-full bg-white border border-slate-400 relative overflow-hidden cursor-pointer ${
+                (selRef.current ? selRef.current.fill : P.fill) === null
+                  ? 'ring-2 ring-indigo-600 ring-offset-1'
+                  : ''
+              }`}
+            >
+              <span className="absolute inset-0 m-auto w-full h-0.5 bg-rose-600 rotate-45" />
+            </button>
+            {allSwatches.map((c) => {
+              const activeFill = selRef.current ? selRef.current.fill : P.fill;
+              const isOn = activeFill && activeFill.toLowerCase() === c.toLowerCase();
+              return (
+                <button
+                  key={`f-${c}`}
+                  type="button"
+                  aria-label={`تعبئة ${c}`}
+                  onClick={() => {
+                    if (selRef.current) {
+                      commit0();
+                      selRef.current.fill = c;
+                      draw();
+                    } else {
+                      propsRef.current.fill = c;
+                    }
+                    setUiTick((v) => v + 1);
+                  }}
+                  style={{ background: c }}
+                  className={`w-7 h-7 rounded-full border border-slate-300 cursor-pointer ${
+                    isOn ? 'ring-2 ring-indigo-600 ring-offset-1' : ''
+                  }`}
+                />
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {activeKind !== 'note' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {!(isHlProp && sel) && (
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">
+                {isTextProp ? 'الحجم' : 'السمك'}
+              </span>
+              <input
+                dir="ltr"
+                type="range"
+                min={isTextProp ? 8 : 1}
+                max={isTextProp ? 120 : isHlProp ? 60 : 40}
+                value={Math.round(currentSizeVal)}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (selRef.current) {
+                    commit0();
+                    if (selRef.current.type === 'text') selRef.current.size = v;
+                    else selRef.current.width = v;
+                    draw();
+                  } else if (activeTool === 'text') {
+                    propsRef.current.textSize = v;
+                  } else {
+                    propsRef.current.width = v;
+                  }
+                  setUiTick((x) => x + 1);
+                }}
+                className="flex-1 min-w-0 accent-indigo-600"
+              />
+              <span className="text-xs font-black font-mono text-slate-700 w-8 text-center">
+                {Math.round(currentSizeVal)}
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">
+              الشفافية
+            </span>
+            <input
+              dir="ltr"
+              type="range"
+              min={10}
+              max={100}
+              value={currentAlphaPct}
+              onChange={(e) => {
+                const pct = Number(e.target.value);
+                if (selRef.current) {
+                  commit0();
+                  selRef.current.alpha = pct / 100;
+                  draw();
+                } else {
+                  propsRef.current.alpha = pct / 100;
+                }
+                setUiTick((x) => x + 1);
+              }}
+              className="flex-1 min-w-0 accent-indigo-600"
+            />
+            <span className="text-xs font-black font-mono text-slate-700 w-10 text-center">
+              {currentAlphaPct}%
+            </span>
+          </div>
+        </div>
+      )}
+
+      {isTextProp && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">الخط</span>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(
+              [
+                { id: 'Cairo', label: 'Cairo' },
+                { id: 'Georgia,serif', label: 'Serif' },
+                { id: 'ui-monospace,Menlo,monospace', label: 'Mono' },
+              ] as Array<{ id: FontChoice; label: string }>
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  if (selRef.current && selRef.current.type === 'text') {
+                    commit0();
+                    selRef.current.font = f.id;
+                    draw();
+                  } else {
+                    propsRef.current.font = f.id;
+                  }
+                  setUiTick((v) => v + 1);
+                }}
+                className={`min-h-[36px] px-3 rounded-full text-xs font-bold cursor-pointer ${
+                  currentFont === f.id ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                if (selRef.current && selRef.current.type === 'text') {
+                  commit0();
+                  selRef.current.bold = selRef.current.bold ? 0 : 1;
+                  draw();
+                } else {
+                  propsRef.current.bold = propsRef.current.bold ? 0 : 1;
+                }
+                setUiTick((v) => v + 1);
+              }}
+              className={`min-h-[36px] px-3 rounded-full text-xs font-black cursor-pointer ${
+                currentBold ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+              }`}
+            >
+              B
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeTool === 'shape' && !sel && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">الشكل</span>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(
+              [
+                { id: 'rect', label: 'مستطيل' },
+                { id: 'ell', label: 'دائرة' },
+                { id: 'line', label: 'خط' },
+                { id: 'arrow', label: 'سهم' },
+              ] as Array<{ id: ShapeKind; label: string }>
+            ).map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => {
+                  propsRef.current.shape = s.id;
+                  setUiTick((v) => v + 1);
+                }}
+                className={`min-h-[36px] px-3 rounded-full text-xs font-bold font-ios cursor-pointer ${
+                  P.shape === s.id ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+                }`}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {activeTool === 'hl' && !sel && (
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px] font-black font-ios text-slate-500 min-w-[44px]">النمط</span>
+          <div className="flex items-center gap-1.5">
+            {(
+              [
+                { id: 'rect', label: 'مستطيل' },
+                { id: 'free', label: 'ماركر حر' },
+              ] as Array<{ id: HlMode; label: string }>
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  propsRef.current.hlm = m.id;
+                  setUiTick((v) => v + 1);
+                }}
+                className={`min-h-[36px] px-3 rounded-full text-xs font-bold font-ios cursor-pointer ${
+                  P.hlm === m.id ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const renderSidebarPanelContent = (isMobileSheet = false) => (
+    <div className="flex flex-col h-full gap-3">
+      {/* Sidebar Tabs */}
+      <div className="grid grid-cols-3 gap-1.5 shrink-0">
+        {(
+          [
+            ['pages', `الصفحات (${pageCount})`],
+            ['search', 'البحث'],
+            ['notes', `ملاحظات (${allNotes.length})`],
+          ] as Array<[SidebarTab, string]>
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSidebarTab(id)}
+            className={`min-h-[40px] px-2 rounded-xl text-[11px] font-black font-ios cursor-pointer truncate ${
+              sidebarTab === id ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* Tab 1: Pages Management */}
+      {sidebarTab === 'pages' && (
+        <>
+          <div className="grid grid-cols-2 gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handlePageAction('rot')}
+              className="min-h-[38px] rounded-xl clay-btn text-[11px] font-bold font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>تدوير</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePageAction('dup')}
+              className="min-h-[38px] rounded-xl clay-btn text-[11px] font-bold font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>نسخ</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePageAction('blank')}
+              className="min-h-[38px] rounded-xl clay-btn text-[11px] font-bold font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>صفحة فاضية</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => mergePdfInputRef.current?.click()}
+              className="min-h-[38px] rounded-xl clay-purple-soft text-[11px] font-black font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>دمج PDF</span>
+            </button>
+          </div>
+
+          {/* Selection & Batch Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 px-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedPageIds.size === pagesRef.current.length) {
+                  setSelectedPageIds(new Set());
+                } else {
+                  setSelectedPageIds(new Set(pagesRef.current.map((p) => p.id)));
+                }
+              }}
+              className="text-[11px] font-bold font-ios text-indigo-700 inline-flex items-center gap-1 cursor-pointer min-h-[32px]"
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              <span>{selectedPageIds.size === pagesRef.current.length ? 'إلغاء التحديد' : 'تحديد الكل'}</span>
+            </button>
+            {selectedPageIds.size > 0 && (
+              <span className="text-[11px] font-black font-ios text-slate-600">
+                محدد: {selectedPageIds.size}
+              </span>
+            )}
+          </div>
+
+          {selectedPageIds.size > 0 && (
+            <div className="grid grid-cols-3 gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleBatchRotate()}
+                className="min-h-[36px] rounded-xl clay-btn text-[10px] font-black font-ios text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <RotateCw className="w-3 h-3" />
+                <span>تدوير المحدد</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExtractSelectedPages}
+                className="min-h-[36px] rounded-xl clay-apple-blue text-[10px] font-black font-ios text-white inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Scissors className="w-3 h-3" />
+                <span>استخراج PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchDeleteConfirmOpen(true)}
+                className="min-h-[36px] rounded-xl clay-btn text-[10px] font-black font-ios text-rose-600 inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>حذف المحدد</span>
+              </button>
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto space-y-2 pr-0.5 min-h-0">
+            {loadingThumbs && pageThumbs.length === 0 ? (
+              <div className="text-center py-8 text-xs font-bold font-ios text-slate-500">
+                جاري تجهيز مصغرات الصفحات...
+              </div>
+            ) : (
+              pagesRef.current.map((pgItem, idx) => {
+                const isSelected = selectedPageIds.has(pgItem.id);
+                const srcUrl = pageThumbs[idx] || '';
+                const noteCnt = pgItem.annots.filter((a) => a.type === 'note').length;
+                return (
+                  <div
+                    key={pgItem.id}
+                    draggable
+                    onDragStart={() => setDraggedPageIdx(idx)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (draggedPageIdx !== null) void handleReorderDrop(draggedPageIdx, idx);
+                    }}
+                    className={`clay-card p-2 rounded-xl transition flex items-center gap-2 ${
+                      idx === curPage ? 'ring-2 ring-indigo-600 bg-white' : ''
+                    } ${draggedPageIdx === idx ? 'opacity-50' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => togglePageSelection(pgItem.id)}
+                      aria-label={`تحديد صفحة ${idx + 1}`}
+                      className="w-8 h-8 rounded-lg clay-btn flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      {isSelected ? (
+                        <CheckSquare className="w-4 h-4 text-indigo-600" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        curRef.current = idx;
+                        selRef.current = null;
+                        void showPage();
+                        if (isMobileSheet) setMobileDrawerOpen(false);
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-2 text-right cursor-pointer"
+                    >
+                      {srcUrl ? (
+                        <img
+                          src={srcUrl}
+                          alt={`صفحة ${idx + 1}`}
+                          className="w-12 h-16 object-cover rounded-lg bg-white border border-slate-200 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-12 h-16 rounded-lg bg-white border border-slate-200 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-black font-ios text-slate-900">
+                          صفحة {idx + 1}
+                        </div>
+                        <div className="text-[10px] font-ios text-slate-500">
+                          {pgItem.blank ? 'صفحة A4 مضافة' : `${pgItem.annots.length} عنصر`}
+                          {noteCnt > 0 ? ` · ${noteCnt} ملاحظة` : ''}
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex flex-col gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => void handlePageAction('mvUp', idx)}
+                        aria-label={`تحريك صفحة ${idx + 1} للأعلى`}
+                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx >= pageCount - 1}
+                        onClick={() => void handlePageAction('mvDown', idx)}
+                        aria-label={`تحريك صفحة ${idx + 1} للأسفل`}
+                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+
+      {/* Tab 2: Document Search */}
+      {sidebarTab === 'search' && (
+        <div className="flex flex-col flex-1 min-h-0 space-y-3">
+          {isScannedDoc && (
+            <ToolAlert tone="warning">
+              يبدو أن هذا المستند مصور (Scan بدون طبقة نصية). البحث وتحديد النص لا يعملان بدون OCR.
+            </ToolAlert>
+          )}
+          <div className="flex items-center gap-1.5">
+            <div className="flex-1 min-w-0 clay-inset rounded-xl px-3 min-h-[42px] flex items-center gap-2">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="ابحث داخل المستند..."
+                className="w-full min-w-0 bg-transparent text-xs sm:text-sm font-ios text-slate-900 outline-none"
+              />
+            </div>
+          </div>
+
+          {searchQuery.trim() && (
+            <div className="flex items-center justify-between gap-2 text-xs font-bold font-ios">
+              <span className="text-slate-600">
+                {searchResults.hits.length > 0
+                  ? `${searchResults.totalMatches} نتيجة في ${searchResults.hits.length} صفحة`
+                  : 'لا توجد نتائج مطابقة'}
+              </span>
+              {searchResults.hits.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => jumpToSearchHit(activeHitCursor - 1)}
+                    aria-label="النتيجة السابقة"
+                    className="w-8 h-8 rounded-lg clay-btn flex items-center justify-center cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                  <span className="font-mono text-[11px] text-indigo-700 px-1">
+                    {activeHitCursor + 1}/{searchResults.hits.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => jumpToSearchHit(activeHitCursor + 1)}
+                    aria-label="النتيجة التالية"
+                    className="w-8 h-8 rounded-lg clay-btn flex items-center justify-center cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto space-y-2 min-h-0">
+            {searchResults.hits.map((hit, idx) => (
+              <button
+                key={`${hit.pageIndex}-${idx}`}
+                type="button"
+                onClick={() => {
+                  jumpToSearchHit(idx);
+                  if (isMobileSheet) setMobileDrawerOpen(false);
+                }}
+                className={`w-full clay-card p-2.5 rounded-xl text-right space-y-1 cursor-pointer ${
+                  idx === activeHitCursor ? 'ring-2 ring-indigo-500 bg-white' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between text-[11px] font-black font-ios text-indigo-700">
+                  <span>صفحة {hit.pageIndex + 1}</span>
+                  <span>{hit.count} تطابق</span>
+                </div>
+                <p className="text-[11px] font-ios text-slate-600 line-clamp-2 leading-relaxed">
+                  {hit.snippet}
+                </p>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Sticky Notes List */}
+      {sidebarTab === 'notes' && (
+        <div className="flex flex-col flex-1 min-h-0 space-y-2.5">
+          <p className="text-[11px] font-ios text-slate-500">
+            اختر أداة «ملاحظة» ثم انقر في أي موضع بالصفحة لإضافة تعليق.
+          </p>
+          <div className="flex-1 overflow-y-auto space-y-2 min-h-0">
+            {allNotes.length === 0 ? (
+              <div className="clay-inset p-5 rounded-2xl text-center text-xs font-bold font-ios text-slate-500">
+                لا توجد ملاحظات بعد في هذا المستند.
+              </div>
+            ) : (
+              allNotes.map((item) => (
+                <div
+                  key={item.annot.id}
+                  className="clay-card p-2.5 rounded-xl space-y-1.5 text-right"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        curRef.current = item.pageIndex;
+                        selRef.current = item.annot;
+                        toolRef.current = 'select';
+                        setActiveTool('select');
+                        void showPage();
+                        if (isMobileSheet) setMobileDrawerOpen(false);
+                      }}
+                      className="text-xs font-black font-ios text-indigo-700 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <span
+                        className="w-5 h-5 rounded-full text-white text-[10px] flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: item.annot.color || '#F59E0B' }}
+                      >
+                        {item.indexInPage}
+                      </span>
+                      <span>
+                        {item.annot.title || `ملاحظة — صفحة ${item.pageIndex + 1}`}
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          curRef.current = item.pageIndex;
+                          openTextOrNoteModal('note', item.annot.x || 80, item.annot.y || 80, item.annot);
+                        }}
+                        aria-label="تعديل الملاحظة"
+                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center text-slate-600 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          commit();
+                          const pg = pagesRef.current[item.pageIndex];
+                          if (pg) {
+                            pg.annots = pg.annots.filter((a) => a !== item.annot);
+                            if (selRef.current === item.annot) selRef.current = null;
+                            draw();
+                            setUiTick((v) => v + 1);
+                          }
+                        }}
+                        aria-label="حذف الملاحظة"
+                        className="w-7 h-7 rounded-lg clay-btn flex items-center justify-center text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-xs font-ios text-slate-700 whitespace-pre-wrap leading-relaxed">
+                    {item.annot.text}
+                  </p>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
   return (
-    <div className="clay-card p-3 sm:p-5 space-y-4 relative bg-[#EEF2F7]">
+    <div className="clay-card p-2.5 sm:p-4 space-y-3 relative bg-[#EEF2F7]">
       <input
         ref={imgInputRef}
         type="file"
@@ -1446,15 +2687,28 @@ export const PdfEditorTool: React.FC = () => {
           e.target.value = '';
         }}
       />
+      <input
+        ref={mergePdfInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        className="sr-only"
+        onChange={(e) => {
+          void handleImportMergePdf(e.target.files?.[0]);
+          e.target.value = '';
+        }}
+      />
 
       {toastMsg && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900 text-white text-xs font-black font-ios shadow-lg">
+        <div
+          role="status"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900 text-white text-xs font-black font-ios shadow-lg max-w-[90vw] text-center"
+        >
           {toastMsg}
         </div>
       )}
 
       {!hasDoc ? (
-        <div className="py-10 sm:py-14 px-3 max-w-xl mx-auto text-center space-y-5">
+        <div className="py-8 sm:py-12 px-2 max-w-xl mx-auto text-center space-y-5">
           <div className="w-16 h-16 rounded-3xl clay-apple-blue text-white flex items-center justify-center mx-auto shadow-md">
             <Upload className="w-8 h-8" />
           </div>
@@ -1462,26 +2716,20 @@ export const PdfEditorTool: React.FC = () => {
             <h2 className="text-lg sm:text-xl font-black font-decorative text-slate-900">
               محرر مستندات PDF الاحترافي
             </h2>
-            <p className="text-xs sm:text-sm font-ios text-slate-600">
-              حرر صفحاتك، أضف توقيعك، نصوصك، وأشكالَك الهندسية محليًا وبأمان تام دون رفع أي ملف للخارج.
+            <p className="text-xs sm:text-sm font-ios text-slate-600 leading-relaxed">
+              تعديل وترتيب ودمج الصفحات، إضافة النصوص والملاحظات والتظليل والتوقيع اليدوي وتحديد ونسخ النص مع الحفاظ على جودة PDF النصية محليًا 100%.
             </p>
           </div>
 
-          <label className="flex flex-col items-center justify-center gap-2 min-h-[175px] p-6 rounded-3xl clay-inset cursor-pointer hover:ring-2 hover:ring-indigo-400/60 transition">
-            <input
-              type="file"
-              accept="application/pdf,.pdf"
-              className="sr-only"
-              onChange={(e) => {
-                void handleFileUpload(e.target.files?.[0]);
-                e.target.value = '';
-              }}
-            />
-            <div className="text-sm sm:text-base font-black font-ios text-slate-900">
-              اضغط لاختيار ملف PDF للتحرير أو اسحبه وأفلته هنا
-            </div>
-            <div className="text-xs font-ios text-slate-500">مستندات PDF بجميع الأحجام</div>
-          </label>
+          <ToolDropzone
+            accept="application/pdf,.pdf"
+            title="اختر ملف PDF للتحرير أو اسحبه وأفلته هنا"
+            subtitle="يدعم جميع الملفات · يمكنك أيضًا استيراد صفحات إضافية ودمجها لاحقًا"
+            icon={<Upload className="w-5 h-5 text-indigo-700" />}
+            onFiles={(files) => {
+              void handleFileUpload(files?.[0]);
+            }}
+          />
 
           <div className="flex flex-wrap justify-center gap-2">
             <button
@@ -1494,60 +2742,59 @@ export const PdfEditorTool: React.FC = () => {
             </button>
           </div>
 
-          {statusMsg && (
-            <p className="text-xs font-bold font-ios text-indigo-600 min-h-[18px]">{statusMsg}</p>
+          {loadingMsg && (
+            <p className="text-xs font-bold font-ios text-indigo-700">{loadingMsg}</p>
           )}
+          {openError && <ToolAlert tone="error">{openError}</ToolAlert>}
         </div>
       ) : (
-        <div className="space-y-4">
-          {/* Professional Top Action & Toolbar Header */}
-          <div className="clay-inset px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
+        <div className="space-y-2.5 sm:space-y-3">
+          {/* Unified Workspace Top Toolbar */}
+          <div className="clay-inset px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-2xl flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              {/* Desktop Sidebar toggle */}
               <button
                 type="button"
-                onClick={() => setThumbsOpen(!thumbsOpen)}
-                title="لوحة المصغرات"
-                aria-label="إظهار أو إخفاء مصغرات الصفحات"
-                className="w-10 h-10 rounded-xl clay-btn flex items-center justify-center text-slate-700 hover:text-indigo-700 cursor-pointer shrink-0"
+                onClick={() => setSidebarOpen(!sidebarOpen)}
+                title="لوحة الصفحات والبحث"
+                aria-label="إظهار أو إخفاء اللوحة الجانبية"
+                className="hidden lg:inline-flex w-10 h-10 rounded-xl clay-btn items-center justify-center text-slate-700 hover:text-indigo-700 cursor-pointer shrink-0"
               >
-                {thumbsOpen ? <PanelLeftClose className="w-5 h-5" /> : <PanelLeftOpen className="w-5 h-5" />}
+                {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
               </button>
 
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-black font-ios text-slate-900 truncate max-w-[160px] sm:max-w-[280px]">
-                  {fname}.pdf
-                </div>
-                <div className="text-[11px] font-ios text-slate-500">
-                  {pageCount} صفحة · نسبة العرض {zoomPct}%
-                </div>
-              </div>
-
+              {/* Mobile Drawer button */}
               <button
                 type="button"
                 onClick={() => {
-                  setHasDoc(false);
-                  void pdfDocRef.current?.destroy?.();
-                  pdfDocRef.current = null;
-                  srcBytesRef.current = null;
-                  pagesRef.current = [];
-                  histRef.current = [];
-                  futRef.current = [];
-                  selRef.current = null;
+                  setSidebarTab('pages');
+                  setMobileDrawerOpen(true);
                 }}
-                className="px-3 py-1.5 rounded-full clay-btn text-[11px] font-bold font-ios text-slate-600 cursor-pointer shrink-0"
+                aria-label="فتح الصفحات والبحث والملاحظات"
+                className="lg:hidden min-h-[40px] px-2.5 rounded-xl clay-btn inline-flex items-center gap-1 text-xs font-black font-ios text-slate-700 cursor-pointer shrink-0"
               >
-                فتح ملف آخر
+                <Layers className="w-4 h-4 text-indigo-600" />
+                <span>الصفحات</span>
               </button>
+
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-black font-ios text-slate-900 truncate max-w-[175px] sm:max-w-[320px]">
+                  {fname}.pdf
+                </div>
+                <div className="text-[10px] sm:text-[11px] font-ios text-slate-500">
+                  {pageCount} صفحة · {zoomPct}%
+                </div>
+              </div>
             </div>
 
-            <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap">
               <button
                 type="button"
                 disabled={!canUndo}
                 onClick={handleUndo}
                 title="تراجع"
                 aria-label="تراجع"
-                className="w-9 h-9 rounded-xl clay-btn flex items-center justify-center text-slate-700 disabled:opacity-30 cursor-pointer"
+                className="w-10 h-10 rounded-xl clay-btn flex items-center justify-center text-slate-700 disabled:opacity-30 cursor-pointer"
               >
                 <Undo2 className="w-4 h-4" />
               </button>
@@ -1557,142 +2804,146 @@ export const PdfEditorTool: React.FC = () => {
                 onClick={handleRedo}
                 title="إعادة"
                 aria-label="إعادة"
-                className="w-9 h-9 rounded-xl clay-btn flex items-center justify-center text-slate-700 disabled:opacity-30 cursor-pointer"
+                className="w-10 h-10 rounded-xl clay-btn flex items-center justify-center text-slate-700 disabled:opacity-30 cursor-pointer"
               >
                 <Redo2 className="w-4 h-4" />
               </button>
+
               <button
                 type="button"
-                onClick={() => {
-                  zoomRef.current = Math.min(4, zoomRef.current * 1.25);
-                  setZoomPct(Math.round(zoomRef.current * 100));
-                  void showPage();
-                }}
-                title="تكبير"
-                aria-label="تكبير"
-                className="w-9 h-9 rounded-xl clay-btn flex items-center justify-center text-slate-700 cursor-pointer"
-              >
-                <ZoomIn className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  zoomRef.current = Math.max(0.5, zoomRef.current / 1.25);
-                  setZoomPct(Math.round(zoomRef.current * 100));
-                  void showPage();
-                }}
+                onClick={() => handleZoomTo(zoomRef.current / 1.2)}
                 title="تصغير"
                 aria-label="تصغير"
-                className="w-9 h-9 rounded-xl clay-btn flex items-center justify-center text-slate-700 cursor-pointer"
+                className="w-10 h-10 rounded-xl clay-btn flex items-center justify-center text-slate-700 cursor-pointer"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
               <button
                 type="button"
-                disabled={isSaving}
-                onClick={() => void handleSavePdf()}
-                className="min-h-[40px] px-5 rounded-xl clay-apple-blue text-xs sm:text-sm font-black font-ios text-white inline-flex items-center gap-2 disabled:opacity-50 cursor-pointer shadow-sm"
+                onClick={() => handleZoomTo(zoomRef.current * 1.2)}
+                title="تكبير"
+                aria-label="تكبير"
+                className="w-10 h-10 rounded-xl clay-btn flex items-center justify-center text-slate-700 cursor-pointer"
               >
-                <Download className="w-4 h-4" />
-                <span>{saveLabel}</span>
+                <ZoomIn className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleZoomTo(1, fitMode === 'width' ? 'page' : 'width')}
+                title={fitMode === 'width' ? 'ملاءمة الصفحة بالكامل' : 'ملاءمة العرض'}
+                aria-label="تبديل وضع الملاءمة"
+                className={`hidden sm:inline-flex min-h-[40px] px-3 rounded-xl text-[11px] font-bold font-ios items-center gap-1 cursor-pointer ${
+                  fitMode !== 'custom' ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+                }`}
+              >
+                {fitMode === 'page' ? (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <MoveHorizontal className="w-3.5 h-3.5" />
+                )}
+                <span>{fitMode === 'page' ? 'الصفحة' : 'العرض'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSidebarTab('search');
+                  if (window.innerWidth < 1024) setMobileDrawerOpen(true);
+                  else setSidebarOpen(true);
+                }}
+                aria-label="بحث في المستند"
+                className="w-10 h-10 rounded-xl clay-btn flex items-center justify-center text-slate-700 cursor-pointer"
+              >
+                <Search className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setHasDoc(false);
+                  void cleanupAllDocs();
+                  pagesRef.current = [];
+                  histRef.current = [];
+                  futRef.current = [];
+                  selRef.current = null;
+                }}
+                className="hidden sm:inline-flex min-h-[40px] px-3 rounded-xl clay-btn text-xs font-bold font-ios text-slate-600 cursor-pointer items-center"
+              >
+                ملف آخر
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setExportError(null);
+                  setExportModalOpen(true);
+                }}
+                className="min-h-[40px] px-3 sm:px-4 rounded-xl clay-apple-blue text-xs sm:text-sm font-black font-ios text-white inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>تصدير</span>
               </button>
             </div>
           </div>
 
-          {/* Main Workspace Layout (Sidebar + Preview Canvas + Properties) */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
-            {/* Left/Sidebar: Thumbnails & Page Operations */}
-            {thumbsOpen && (
-              <div className="lg:col-span-3 clay-inset p-3.5 rounded-2xl space-y-3 max-h-[620px] flex flex-col">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black font-ios text-slate-800">إدارة وترتيب الصفحات</span>
-                  <span className="text-[11px] font-mono font-bold text-indigo-600">{pageCount} صفحات</span>
-                </div>
+          {isScannedDoc && (
+            <ToolAlert tone="warning">
+              هذا المستند ممسوح ضوئيًا (صور بدون نص قابل للنسخ). أدوات الرسم والتوقيع وتنظيم الصفحات تعمل بالكامل، ولا تتوفر ميزة OCR محليًا.
+            </ToolAlert>
+          )}
 
-                <div className="grid grid-cols-2 gap-1.5 pb-1">
-                  <button
-                    type="button"
-                    onClick={() => void handlePageAction('rot')}
-                    className="min-h-[34px] rounded-xl clay-btn text-[11px] font-bold font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <RotateCw className="w-3 h-3" />
-                    <span>تدوير</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handlePageAction('dup')}
-                    className="min-h-[34px] rounded-xl clay-btn text-[11px] font-bold font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>نسخ</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handlePageAction('blank')}
-                    className="min-h-[34px] rounded-xl clay-btn text-[11px] font-bold font-ios inline-flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>فاضية</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handlePageAction('del')}
-                    className="min-h-[34px] rounded-xl clay-btn text-[11px] font-bold font-ios text-rose-600 inline-flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    <span>حذف</span>
-                  </button>
-                </div>
+          {activeTool === 'textSelect' && (
+            <ToolAlert
+              tone="info"
+              action={
+                <button
+                  type="button"
+                  disabled={!currentPageText.trim()}
+                  onClick={() => void triggerCopy(currentPageText, 'page-txt')}
+                  className="min-h-[34px] px-3 rounded-full bg-white text-indigo-700 font-black text-[11px] font-ios inline-flex items-center gap-1 disabled:opacity-45 cursor-pointer"
+                >
+                  {copiedKey === 'page-txt' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey === 'page-txt' ? 'تم النسخ' : 'نسخ نص الصفحة'}</span>
+                </button>
+              }
+            >
+              وضع تحديد النص مفعّل: ظلّل أي عبارة على الصفحة لنسخها مباشرة.
+            </ToolAlert>
+          )}
 
-                <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
-                  {loadingThumbs ? (
-                    <div className="text-center py-10 text-xs font-bold font-ios text-slate-500">
-                      جاري تجهيز المصغرات...
-                    </div>
-                  ) : (
-                    pageThumbs.map((srcUrl, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => {
-                          curRef.current = idx;
-                          selRef.current = null;
-                          void showPage();
-                        }}
-                        className={`w-full clay-card p-2 rounded-xl text-center cursor-pointer transition ${
-                          idx === curPage ? 'ring-2 ring-indigo-600 bg-white' : ''
-                        }`}
-                      >
-                        {srcUrl ? (
-                          <img src={srcUrl} alt={`صفحة ${idx + 1}`} className="w-full rounded-lg bg-white" />
-                        ) : (
-                          <div className="aspect-[3/4] rounded-lg bg-white" />
-                        )}
-                        <span className="block mt-1 text-[11px] font-black font-mono text-slate-700">
-                          {idx + 1}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </div>
+          {/* Main Workspace Grid */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+            {/* Desktop Sidebar (Pages / Search / Notes) */}
+            {sidebarOpen && (
+              <aside className="hidden lg:flex lg:col-span-3 clay-inset p-3 rounded-2xl h-[68dvh] sm:h-[75dvh] min-h-[440px] max-h-[840px] flex-col">
+                {renderSidebarPanelContent(false)}
+              </aside>
             )}
 
-            {/* Center Stage: Document Viewer */}
-            <div className={thumbsOpen ? 'lg:col-span-9 space-y-3' : 'lg:col-span-12 space-y-3'}>
+            {/* Document Canvas Stage Column */}
+            <div className={`${sidebarOpen ? 'lg:col-span-9' : 'lg:col-span-12'} space-y-2.5 min-w-0`}>
               <div
                 ref={stageRef}
                 onScroll={() => {
                   if (selRef.current) placeBar();
                 }}
-                className="relative overflow-auto rounded-2xl bg-[#E2E8F2] p-4 sm:p-6 h-[58vh] min-h-[420px] max-h-[660px] shadow-inner flex items-center justify-center"
+                className="relative overflow-auto rounded-2xl bg-[#DFE6F1] p-2 sm:p-4 h-[68dvh] sm:h-[75dvh] min-h-[440px] max-h-[840px] shadow-inner flex items-start justify-center"
               >
                 <div
                   ref={pageBoxRef}
                   dir="ltr"
-                  className="relative mx-auto bg-white shadow-2xl rounded-sm"
+                  className="relative my-auto bg-white shadow-xl rounded-sm overflow-hidden shrink-0"
                 >
                   <canvas ref={baseCanvasRef} className="block w-full h-auto" />
+                  <div
+                    ref={textLayerRef}
+                    className={`absolute inset-0 overflow-hidden leading-none ${
+                      activeTool === 'textSelect'
+                        ? 'z-20 pointer-events-auto select-text cursor-text'
+                        : 'z-0 pointer-events-none select-none'
+                    }`}
+                  />
                   <canvas
                     ref={overCanvasRef}
                     onPointerDown={handleCanvasPointerDown}
@@ -1700,8 +2951,12 @@ export const PdfEditorTool: React.FC = () => {
                     onPointerUp={endCanvasDrag}
                     onPointerCancel={endCanvasDrag}
                     onDoubleClick={() => {
-                      if (toolRef.current === 'select' && selRef.current?.type === 'text') {
-                        openTextPrompt(0, 0, selRef.current);
+                      if (toolRef.current === 'select' && selRef.current) {
+                        if (selRef.current.type === 'text') {
+                          openTextOrNoteModal('text', 0, 0, selRef.current);
+                        } else if (selRef.current.type === 'note') {
+                          openTextOrNoteModal('note', 0, 0, selRef.current);
+                        }
                       }
                     }}
                     style={{
@@ -1709,7 +2964,9 @@ export const PdfEditorTool: React.FC = () => {
                         ? 'none'
                         : 'pan-x pan-y',
                     }}
-                    className="absolute inset-0 w-full h-full cursor-crosshair"
+                    className={`absolute inset-0 w-full h-full z-10 ${
+                      activeTool === 'textSelect' ? 'pointer-events-none' : 'cursor-crosshair'
+                    }`}
                   />
                 </div>
 
@@ -1718,13 +2975,20 @@ export const PdfEditorTool: React.FC = () => {
                   ref={selBarRef}
                   dir="ltr"
                   style={{ display: 'none' }}
-                  className="absolute z-10 flex items-center gap-1 bg-white/95 backdrop-blur-sm rounded-full p-1 shadow-xl border border-slate-200"
+                  className="absolute z-30 flex items-center gap-1 bg-white/95 rounded-full p-1 shadow-xl border border-slate-200"
                 >
-                  {sel?.type === 'text' && (
+                  {(sel?.type === 'text' || sel?.type === 'note') && (
                     <button
                       type="button"
-                      onClick={() => openTextPrompt(0, 0, sel)}
-                      title="تعديل النص"
+                      onClick={() =>
+                        openTextOrNoteModal(
+                          sel.type === 'note' ? 'note' : 'text',
+                          0,
+                          0,
+                          sel
+                        )
+                      }
+                      title="تعديل"
                       className="w-8 h-8 rounded-full clay-btn flex items-center justify-center text-slate-700 cursor-pointer"
                     >
                       <Pencil className="w-3.5 h-3.5" />
@@ -1757,9 +3021,9 @@ export const PdfEditorTool: React.FC = () => {
                 </div>
               </div>
 
-              {/* Page Pager Bar */}
-              <div className="flex items-center justify-center gap-2">
-                <div dir="ltr" className="clay-inset px-3 py-1.5 rounded-full inline-flex items-center gap-3">
+              {/* Compact Pager + Quick Mobile Properties Trigger */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div dir="ltr" className="clay-inset px-2.5 py-1 rounded-full inline-flex items-center gap-2 mx-auto sm:mx-0">
                   <button
                     type="button"
                     disabled={curPage <= 0}
@@ -1771,13 +3035,41 @@ export const PdfEditorTool: React.FC = () => {
                       }
                     }}
                     aria-label="الصفحة السابقة"
-                    className="w-8 h-8 rounded-full clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                    className="w-10 h-10 rounded-full clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
                   >
                     <ArrowLeft className="w-4 h-4" />
                   </button>
-                  <span className="text-xs font-black font-mono text-slate-800 min-w-[64px] text-center">
-                    {curPage + 1} / {pageCount}
-                  </span>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const n = Math.max(1, Math.min(pageCount, Math.round(Number(jumpInput) || 1)));
+                      curRef.current = n - 1;
+                      selRef.current = null;
+                      void showPage();
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-black font-mono text-slate-800"
+                  >
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, pageCount)}
+                      value={jumpInput}
+                      onChange={(e) => setJumpInput(e.target.value)}
+                      onBlur={() => {
+                        const n = Math.max(1, Math.min(pageCount, Math.round(Number(jumpInput) || 1)));
+                        if (n - 1 !== curRef.current) {
+                          curRef.current = n - 1;
+                          selRef.current = null;
+                          void showPage();
+                        } else {
+                          setJumpInput(String(curRef.current + 1));
+                        }
+                      }}
+                      aria-label="رقم الصفحة"
+                      className="w-11 min-h-[36px] text-center bg-white/80 rounded-lg py-1 outline-none focus:ring-2 focus:ring-indigo-400"
+                    />
+                    <span>/ {pageCount}</span>
+                  </form>
                   <button
                     type="button"
                     disabled={curPage >= pageCount - 1}
@@ -1789,304 +3081,54 @@ export const PdfEditorTool: React.FC = () => {
                       }
                     }}
                     aria-label="الصفحة التالية"
-                    className="w-8 h-8 rounded-full clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
+                    className="w-10 h-10 rounded-full clay-btn flex items-center justify-center disabled:opacity-30 cursor-pointer"
                   >
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
+
+                {showPropsPanel && (
+                  <button
+                    type="button"
+                    onClick={() => setPropsSheetOpen(true)}
+                    className="lg:hidden min-h-[40px] px-3.5 rounded-full clay-purple-soft text-xs font-black font-ios inline-flex items-center gap-1.5 cursor-pointer mx-auto sm:mx-0"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>خصائص الأداة</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHasDoc(false);
+                    void cleanupAllDocs();
+                    pagesRef.current = [];
+                    histRef.current = [];
+                    futRef.current = [];
+                    selRef.current = null;
+                  }}
+                  className="sm:hidden min-h-[40px] px-3 rounded-full clay-btn text-[11px] font-bold font-ios text-slate-600 cursor-pointer mx-auto"
+                >
+                  فتح ملف آخر
+                </button>
               </div>
 
-              {/* Properties Inspector Panel */}
+              {/* Desktop Inline Properties Inspector */}
               {showPropsPanel && (
-                <div className="clay-inset p-3.5 rounded-2xl space-y-3">
-                  <div className="flex items-center gap-2.5 flex-wrap">
-                    <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">اللون</span>
-                    <div dir="ltr" className="flex items-center gap-1.5 flex-wrap flex-1">
-                      {allSwatches.map((c) => {
-                        const isOn = currentColor.toLowerCase() === c.toLowerCase();
-                        return (
-                          <button
-                            key={`c-${c}`}
-                            type="button"
-                            onClick={() => {
-                              if (selRef.current) {
-                                commit0();
-                                if (selRef.current.hl) selRef.current.fill = c;
-                                else selRef.current.color = c;
-                                draw();
-                              } else {
-                                propsRef.current.color = c;
-                              }
-                              setUiTick((v) => v + 1);
-                            }}
-                            style={{ background: c }}
-                            className={`w-6 h-6 rounded-full border border-slate-300 cursor-pointer ${
-                              isOn ? 'ring-2 ring-indigo-600 ring-offset-2' : ''
-                            }`}
-                          />
-                        );
-                      })}
-                      <button
-                        type="button"
-                        title="لون مخصص"
-                        onClick={() =>
-                          openColorPicker(currentColor, (c) => {
-                            rememberRecentColor(c);
-                            if (selRef.current) {
-                              commit0();
-                              if (selRef.current.hl) selRef.current.fill = c;
-                              else selRef.current.color = c;
-                              draw();
-                            } else {
-                              propsRef.current.color = c;
-                            }
-                            setUiTick((v) => v + 1);
-                          })
-                        }
-                        className="w-6 h-6 rounded-full border border-slate-300 bg-gradient-to-tr from-rose-500 via-amber-400 to-indigo-600 flex items-center justify-center cursor-pointer"
-                      >
-                        <span className="w-2.5 h-2.5 rounded-full bg-white" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {isShapeProp && !isLineProp && (
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">التعبئة</span>
-                      <div dir="ltr" className="flex items-center gap-1.5 flex-wrap flex-1">
-                        <button
-                          type="button"
-                          title="بدون تعبئة"
-                          onClick={() => {
-                            if (selRef.current) {
-                              commit0();
-                              selRef.current.fill = null;
-                              draw();
-                            } else {
-                              propsRef.current.fill = null;
-                            }
-                            setUiTick((v) => v + 1);
-                          }}
-                          className={`w-6 h-6 rounded-full bg-white border border-slate-400 relative overflow-hidden cursor-pointer ${
-                            (selRef.current ? selRef.current.fill : P.fill) === null
-                              ? 'ring-2 ring-indigo-600 ring-offset-2'
-                              : ''
-                          }`}
-                        >
-                          <span className="absolute inset-0 m-auto w-full h-0.5 bg-rose-600 rotate-45" />
-                        </button>
-                        {allSwatches.map((c) => {
-                          const activeFill = selRef.current ? selRef.current.fill : P.fill;
-                          const isOn = activeFill && activeFill.toLowerCase() === c.toLowerCase();
-                          return (
-                            <button
-                              key={`f-${c}`}
-                              type="button"
-                              onClick={() => {
-                                if (selRef.current) {
-                                  commit0();
-                                  selRef.current.fill = c;
-                                  draw();
-                                } else {
-                                  propsRef.current.fill = c;
-                                }
-                                setUiTick((v) => v + 1);
-                              }}
-                              style={{ background: c }}
-                              className={`w-6 h-6 rounded-full border border-slate-300 cursor-pointer ${
-                                isOn ? 'ring-2 ring-indigo-600 ring-offset-2' : ''
-                              }`}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {!(isHlProp && sel) && (
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">
-                          {isTextProp ? 'الحجم' : 'السمك'}
-                        </span>
-                        <input
-                          dir="ltr"
-                          type="range"
-                          min={isTextProp ? 8 : 1}
-                          max={isTextProp ? 120 : isHlProp ? 60 : 40}
-                          value={Math.round(currentSizeVal)}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            if (selRef.current) {
-                              commit0();
-                              if (selRef.current.type === 'text') selRef.current.size = v;
-                              else selRef.current.width = v;
-                              draw();
-                            } else if (activeTool === 'text') {
-                              propsRef.current.textSize = v;
-                            } else {
-                              propsRef.current.width = v;
-                            }
-                            setUiTick((x) => x + 1);
-                          }}
-                          className="flex-1 accent-indigo-600"
-                        />
-                        <span className="text-xs font-black font-mono text-slate-700 w-8 text-center">
-                          {Math.round(currentSizeVal)}
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">
-                        الشفافية
-                      </span>
-                      <input
-                        dir="ltr"
-                        type="range"
-                        min={10}
-                        max={100}
-                        value={currentAlphaPct}
-                        onChange={(e) => {
-                          const pct = Number(e.target.value);
-                          if (selRef.current) {
-                            commit0();
-                            selRef.current.alpha = pct / 100;
-                            draw();
-                          } else {
-                            propsRef.current.alpha = pct / 100;
-                          }
-                          setUiTick((x) => x + 1);
-                        }}
-                        className="flex-1 accent-indigo-600"
-                      />
-                      <span className="text-xs font-black font-mono text-slate-700 w-10 text-center">
-                        {currentAlphaPct}%
-                      </span>
-                    </div>
-                  </div>
-
-                  {isTextProp && (
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">الخط</span>
-                      <div className="flex items-center gap-1 flex-wrap">
-                        {(
-                          [
-                            { id: 'Cairo', label: 'Cairo' },
-                            { id: 'Georgia,serif', label: 'Serif' },
-                            { id: 'ui-monospace,Menlo,monospace', label: 'Mono' },
-                          ] as Array<{ id: FontChoice; label: string }>
-                        ).map((f) => (
-                          <button
-                            key={f.id}
-                            type="button"
-                            onClick={() => {
-                              if (selRef.current && selRef.current.type === 'text') {
-                                commit0();
-                                selRef.current.font = f.id;
-                                draw();
-                              } else {
-                                propsRef.current.font = f.id;
-                              }
-                              setUiTick((v) => v + 1);
-                            }}
-                            className={`px-3 py-1 rounded-full text-xs font-bold cursor-pointer ${
-                              currentFont === f.id
-                                ? 'clay-pill-active text-indigo-700'
-                                : 'clay-btn text-slate-600'
-                            }`}
-                          >
-                            {f.label}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (selRef.current && selRef.current.type === 'text') {
-                              commit0();
-                              selRef.current.bold = selRef.current.bold ? 0 : 1;
-                              draw();
-                            } else {
-                              propsRef.current.bold = propsRef.current.bold ? 0 : 1;
-                            }
-                            setUiTick((v) => v + 1);
-                          }}
-                          className={`px-3 py-1 rounded-full text-xs font-black cursor-pointer ${
-                            currentBold ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
-                          }`}
-                        >
-                          B
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {activeTool === 'shape' && !sel && (
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">الشكل</span>
-                      <div className="flex items-center gap-1 flex-wrap">
-                        {(
-                          [
-                            { id: 'rect', label: 'مستطيل' },
-                            { id: 'ell', label: 'دائرة' },
-                            { id: 'line', label: 'خط' },
-                            { id: 'arrow', label: 'سهم' },
-                          ] as Array<{ id: ShapeKind; label: string }>
-                        ).map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => {
-                              propsRef.current.shape = s.id;
-                              setUiTick((v) => v + 1);
-                            }}
-                            className={`px-3 py-1 rounded-full text-xs font-bold font-ios cursor-pointer ${
-                              P.shape === s.id ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
-                            }`}
-                          >
-                            {s.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {activeTool === 'hl' && !sel && (
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] font-black font-ios text-slate-500 min-w-[46px]">النمط</span>
-                      <div className="flex items-center gap-1">
-                        {(
-                          [
-                            { id: 'rect', label: 'مستطيل' },
-                            { id: 'free', label: 'ماركر حر' },
-                          ] as Array<{ id: HlMode; label: string }>
-                        ).map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => {
-                              propsRef.current.hlm = m.id;
-                              setUiTick((v) => v + 1);
-                            }}
-                            className={`px-3 py-1 rounded-full text-xs font-bold font-ios cursor-pointer ${
-                              P.hlm === m.id ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
-                            }`}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                <div className="hidden lg:block clay-inset p-3.5 rounded-2xl">
+                  {renderPropertiesControls()}
                 </div>
               )}
 
-              {/* Bottom Editor Toolbar */}
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-1">
+              {/* Scrollable Editor Tool Dock */}
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-0.5">
                 {(
                   [
                     { id: 'select', label: 'تحديد', icon: <MousePointer2 className="w-4 h-4" /> },
+                    { id: 'textSelect', label: 'نسخ نص', icon: <TextCursorInput className="w-4 h-4" /> },
                     { id: 'text', label: 'نص', icon: <TypeIcon className="w-4 h-4" /> },
+                    { id: 'note', label: 'ملاحظة', icon: <MessageSquarePlus className="w-4 h-4" /> },
                     { id: 'pen', label: 'قلم', icon: <Pencil className="w-4 h-4" /> },
                     { id: 'hl', label: 'تظليل', icon: <Highlighter className="w-4 h-4" /> },
                     { id: 'shape', label: 'أشكال', icon: <Shapes className="w-4 h-4" /> },
@@ -2101,7 +3143,7 @@ export const PdfEditorTool: React.FC = () => {
                       key={btn.id}
                       type="button"
                       onClick={() => selectTool(btn.id)}
-                      className={`min-w-[64px] min-h-[50px] px-3 rounded-2xl flex flex-col items-center justify-center gap-1 text-[11px] font-black font-ios shrink-0 transition cursor-pointer ${
+                      className={`min-w-[60px] min-h-[48px] px-2.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[11px] font-black font-ios shrink-0 transition cursor-pointer ${
                         isOn
                           ? 'clay-apple-blue text-white shadow-md'
                           : 'clay-btn text-slate-600 hover:text-indigo-700'
@@ -2113,39 +3155,121 @@ export const PdfEditorTool: React.FC = () => {
                   );
                 })}
               </div>
+
+              <p className="text-[11px] font-ios text-slate-500 text-center">
+                النصوص والتغطية تُضاف كطبقة تعليقات فوق صفحات PDF الأصلية دون حذف أو تعديل تدفق النص الأصلي داخل الملف، بينما يحافظ التصدير على النص الأصلي قابلًا للتحديد والبحث.
+              </p>
             </div>
           </div>
         </div>
       )}
 
-      {/* Text Input Modal */}
-      {textModal.open && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="clay-card max-w-md w-full p-5 space-y-3 bg-[#EEF2F7]">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-black font-ios text-slate-900">
-                {textModal.editing ? 'تعديل النص' : 'أضف نصًا'}
-              </h3>
+      {/* Mobile Drawer Bottom Sheet (Pages / Search / Notes) */}
+      {mobileDrawerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-end justify-center lg:hidden"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileDrawerOpen(false);
+          }}
+        >
+          <div className="clay-card w-full h-[80dvh] rounded-t-3xl p-4 bg-[#EEF2F7] flex flex-col gap-3 pb-[calc(env(safe-area-inset-bottom,0px)+1rem)]">
+            <div className="flex items-center justify-between shrink-0">
+              <h3 className="text-sm font-black font-ios text-slate-900">إدارة المستند</h3>
               <button
                 type="button"
-                onClick={() => setTextModal((prev) => ({ ...prev, open: false }))}
-                className="w-8 h-8 rounded-full clay-btn flex items-center justify-center cursor-pointer"
+                onClick={() => setMobileDrawerOpen(false)}
+                aria-label="إغلاق"
+                className="w-9 h-9 rounded-full clay-btn flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <div className="flex-1 min-h-0 flex flex-col">{renderSidebarPanelContent(true)}</div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Properties Bottom Sheet */}
+      {propsSheetOpen && showPropsPanel && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-end justify-center lg:hidden"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPropsSheetOpen(false);
+          }}
+        >
+          <div className="clay-card w-full max-h-[75dvh] overflow-y-auto rounded-t-3xl p-4 bg-[#EEF2F7] space-y-3 pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)]">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-black font-ios text-slate-900">خصائص الأداة</h3>
+              <button
+                type="button"
+                onClick={() => setPropsSheetOpen(false)}
+                aria-label="إغلاق"
+                className="w-9 h-9 rounded-full clay-btn flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {renderPropertiesControls()}
+            <button
+              type="button"
+              onClick={() => setPropsSheetOpen(false)}
+              className="w-full min-h-[44px] clay-apple-blue rounded-2xl text-xs font-black font-ios text-white cursor-pointer"
+            >
+              تطبيق وإغلاق
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Text / Sticky Note Input Modal */}
+      {textModal.open && (
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="clay-card max-w-md w-full rounded-t-3xl sm:rounded-3xl p-5 space-y-3 bg-[#EEF2F7] pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)] sm:pb-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-black font-ios text-slate-900">
+                {textModal.kind === 'note'
+                  ? textModal.editing
+                    ? 'تعديل الملاحظة'
+                    : 'إضافة ملاحظة جديدة'
+                  : textModal.editing
+                  ? 'تعديل النص'
+                  : 'إضافة نص جديد'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTextModal((prev) => ({ ...prev, open: false }))}
+                className="w-9 h-9 rounded-full clay-btn flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {textModal.kind === 'note' && (
+              <input
+                type="text"
+                value={textModal.title}
+                onChange={(e) => setTextModal((prev) => ({ ...prev, title: e.target.value }))}
+                placeholder="عنوان الملاحظة (اختياري)..."
+                className="w-full min-h-[42px] clay-inset rounded-xl px-3.5 text-xs sm:text-sm font-bold font-ios text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            )}
+
             <textarea
               autoFocus
               value={textModal.value}
               onChange={(e) => setTextModal((prev) => ({ ...prev, value: e.target.value }))}
-              placeholder="اكتب النص هنا..."
+              placeholder={textModal.kind === 'note' ? 'اكتب تعليقك أو ملاحظتك...' : 'اكتب النص هنا...'}
               className="w-full min-h-[115px] clay-inset rounded-2xl p-3 text-sm font-bold font-ios text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <div className="flex gap-2">
               <button
                 type="button"
                 onClick={() => setTextModal((prev) => ({ ...prev, open: false }))}
-                className="flex-1 min-h-[42px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer"
               >
                 إلغاء
               </button>
@@ -2158,19 +3282,35 @@ export const PdfEditorTool: React.FC = () => {
                   commit();
                   if (textModal.editing) {
                     textModal.editing.text = trimmed;
+                    if (textModal.kind === 'note') {
+                      textModal.editing.title = textModal.title.trim() || undefined;
+                    }
                   } else {
                     const Pnow = propsRef.current;
-                    const created: Annot = {
-                      type: 'text',
-                      text: trimmed,
-                      x: textModal.x,
-                      y: textModal.y,
-                      size: Pnow.textSize,
-                      color: Pnow.color,
-                      font: Pnow.font,
-                      bold: Pnow.bold,
-                      alpha: Pnow.alpha,
-                    };
+                    const created: Annot =
+                      textModal.kind === 'note'
+                        ? {
+                            id: createEditorUid('note'),
+                            type: 'note',
+                            title: textModal.title.trim() || undefined,
+                            text: trimmed,
+                            x: textModal.x,
+                            y: textModal.y,
+                            color: Pnow.color === '#000000' ? '#F59E0B' : Pnow.color,
+                            alpha: 1,
+                          }
+                        : {
+                            id: createEditorUid('an'),
+                            type: 'text',
+                            text: trimmed,
+                            x: textModal.x,
+                            y: textModal.y,
+                            size: Pnow.textSize,
+                            color: Pnow.color,
+                            font: Pnow.font,
+                            bold: Pnow.bold,
+                            alpha: Pnow.alpha,
+                          };
                     pagesRef.current[curRef.current].annots.push(created);
                     toolRef.current = 'select';
                     setActiveTool('select');
@@ -2179,9 +3319,9 @@ export const PdfEditorTool: React.FC = () => {
                   draw();
                   setUiTick((v) => v + 1);
                 }}
-                className="flex-1 min-h-[42px] rounded-full clay-apple-blue text-xs font-black font-ios text-white cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-full clay-apple-blue text-xs font-black font-ios text-white cursor-pointer"
               >
-                حفظ النص
+                حفظ
               </button>
             </div>
           </div>
@@ -2190,8 +3330,8 @@ export const PdfEditorTool: React.FC = () => {
 
       {/* Signature Pad Modal */}
       {signModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="clay-card max-w-lg w-full p-5 space-y-3 bg-[#EEF2F7]">
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="clay-card max-w-lg w-full rounded-t-3xl sm:rounded-3xl p-5 space-y-3 bg-[#EEF2F7] pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)] sm:pb-5">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-black font-ios text-slate-900">توقيعك بخط اليد</h3>
               <button
@@ -2200,7 +3340,7 @@ export const PdfEditorTool: React.FC = () => {
                   setSignModalOpen(false);
                   selectTool('select');
                 }}
-                className="w-8 h-8 rounded-full clay-btn flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-full clay-btn flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2262,7 +3402,7 @@ export const PdfEditorTool: React.FC = () => {
                     type="button"
                     onClick={() => setSignInk(col)}
                     style={{ background: col }}
-                    className={`w-6 h-6 rounded-full border border-slate-300 cursor-pointer ${
+                    className={`w-7 h-7 rounded-full border border-slate-300 cursor-pointer ${
                       signInk === col ? 'ring-2 ring-indigo-600 ring-offset-2' : ''
                     }`}
                   />
@@ -2273,14 +3413,14 @@ export const PdfEditorTool: React.FC = () => {
               <button
                 type="button"
                 onClick={clearSignature}
-                className="flex-1 min-h-[42px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer"
               >
                 مسح
               </button>
               <button
                 type="button"
                 onClick={addSignature}
-                className="flex-1 min-h-[42px] rounded-full clay-apple-blue text-xs font-black font-ios text-white cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-full clay-apple-blue text-xs font-black font-ios text-white cursor-pointer"
               >
                 إضافة التوقيع للمستند
               </button>
@@ -2291,20 +3431,19 @@ export const PdfEditorTool: React.FC = () => {
 
       {/* Custom Color Picker Modal */}
       {pickerModal.open && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4">
           <div className="clay-card max-w-sm w-full p-5 space-y-3 bg-[#EEF2F7]">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-black font-ios text-slate-900">اختر لونًا مخصصًا</h3>
               <button
                 type="button"
                 onClick={() => setPickerModal((prev) => ({ ...prev, open: false }))}
-                className="w-8 h-8 rounded-full clay-btn flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-full clay-btn flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div
-              ref={pickerBoxRef}
               onPointerDown={(e) => {
                 pickerDownRef.current = true;
                 const r = e.currentTarget.getBoundingClientRect();
@@ -2380,7 +3519,7 @@ export const PdfEditorTool: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setPickerModal((prev) => ({ ...prev, open: false }))}
-                className="flex-1 min-h-[42px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer"
               >
                 إلغاء
               </button>
@@ -2392,7 +3531,7 @@ export const PdfEditorTool: React.FC = () => {
                   setPickerModal((prev) => ({ ...prev, open: false }));
                   cb?.(chosen);
                 }}
-                className="flex-1 min-h-[42px] rounded-full clay-apple-blue text-xs font-black font-ios text-white cursor-pointer"
+                className="flex-1 min-h-[44px] rounded-full clay-apple-blue text-xs font-black font-ios text-white cursor-pointer"
               >
                 تم
               </button>
@@ -2401,13 +3540,114 @@ export const PdfEditorTool: React.FC = () => {
         </div>
       )}
 
+      {/* Export Settings Modal */}
+      {exportModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="clay-card max-w-md w-full rounded-t-3xl sm:rounded-3xl p-5 space-y-4 bg-[#EEF2F7] pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)] sm:pb-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-black font-ios text-slate-900">تصدير وحفظ ملف PDF</h3>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => setExportModalOpen(false)}
+                className="w-9 h-9 rounded-full clay-btn flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs font-bold font-ios text-slate-600 block">اسم الملف الصادر</label>
+              <div className="flex items-center gap-1.5" dir="ltr">
+                <input
+                  type="text"
+                  value={exportName}
+                  onChange={(e) => setExportName(e.target.value)}
+                  className="flex-1 min-w-0 min-h-[44px] clay-inset rounded-xl px-3 text-xs sm:text-sm font-mono font-bold text-slate-900 outline-none"
+                />
+                <span className="text-xs font-mono font-bold text-slate-500 shrink-0">.pdf</span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-xs font-bold font-ios text-slate-600 block">نطاق الصفحات</span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExportScope('all')}
+                  className={`min-h-[42px] rounded-xl text-xs font-black font-ios cursor-pointer ${
+                    exportScope === 'all' ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+                  }`}
+                >
+                  كل الصفحات ({pageCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExportScope('custom')}
+                  className={`min-h-[42px] rounded-xl text-xs font-black font-ios cursor-pointer ${
+                    exportScope === 'custom' ? 'clay-pill-active text-indigo-700' : 'clay-btn text-slate-600'
+                  }`}
+                >
+                  نطاق مخصص
+                </button>
+              </div>
+              {exportScope === 'custom' && (
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={exportRangeSpec}
+                  onChange={(e) => setExportRangeSpec(e.target.value)}
+                  placeholder={`مثال: 1-3, ${pageCount}`}
+                  className="w-full min-h-[44px] clay-inset rounded-xl px-3.5 text-xs sm:text-sm font-mono font-bold text-slate-900 outline-none"
+                />
+              )}
+            </div>
+
+            <div className="clay-inset px-3.5 py-2.5 rounded-xl flex items-center justify-between text-xs font-ios">
+              <span className="text-slate-600 font-bold">الحجم التقديري التقريبي</span>
+              <span className="font-mono font-black text-indigo-700">{formatBytesAr(estimatedBytes)}</span>
+            </div>
+
+            {exportError && <ToolAlert tone="error">{exportError}</ToolAlert>}
+            {isSaving && <ToolProgressBar value={saveProgress} label="جاري بناء الملف مع الحفاظ على النصوص..." />}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => setExportModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-full clay-btn text-xs font-black font-ios text-slate-700 cursor-pointer disabled:opacity-45"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={handleConfirmExport}
+                className="flex-1 min-h-[44px] rounded-full clay-apple-blue text-xs font-black font-ios text-white inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+              >
+                <Download className="w-4 h-4" />
+                <span>{isSaving ? 'جاري الحفظ...' : 'بدء التصدير'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Batch Delete Confirmation */}
+      <ToolConfirmDialog
+        open={batchDeleteConfirmOpen}
+        title="حذف الصفحات المحددة؟"
+        description={`سيتم حذف ${selectedPageIds.size} صفحة من نسخة التحرير الحالية (يمكنك التراجع فورًا باستخدام زر تراجع).`}
+        confirmLabel="حذف المحدد"
+        onConfirm={() => void handleBatchDeleteConfirmed()}
+        onCancel={() => setBatchDeleteConfirmOpen(false)}
+      />
+
       {/* Save Result Modal */}
       {saveResult && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="clay-card max-w-md w-full p-6 text-center space-y-4 bg-[#EEF2F7]">
-            <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
-              <CheckCircle2 className="w-7 h-7" />
-            </div>
+        <div className="fixed inset-0 z-50 bg-slate-900/45 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="clay-card max-w-md w-full rounded-t-3xl sm:rounded-3xl p-6 text-center space-y-4 bg-[#EEF2F7] pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)] sm:pb-6">
             <div>
               <h3 className="text-lg font-black font-ios text-slate-900">ملف PDF جاهز للتنزيل</h3>
               <p className="text-xs font-ios text-slate-600 mt-1">{saveResult.info}</p>
@@ -2434,7 +3674,7 @@ export const PdfEditorTool: React.FC = () => {
             <button
               type="button"
               onClick={() => setSaveResult(null)}
-              className="w-full min-h-[40px] rounded-full clay-btn text-xs font-bold font-ios text-slate-600 cursor-pointer"
+              className="w-full min-h-[44px] rounded-full clay-btn text-xs font-bold font-ios text-slate-600 cursor-pointer"
             >
               متابعة التعديل بالمحرر
             </button>

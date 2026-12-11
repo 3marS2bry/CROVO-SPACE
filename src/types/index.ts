@@ -79,6 +79,7 @@ export interface ToolVideo {
 
 export type NewsColor = 'indigo' | 'sky' | 'emerald' | 'amber' | 'rose' | 'purple';
 export type NewsSize = 'sm' | 'md' | 'lg';
+export type NewsPostType = 'text' | 'image' | 'gallery' | 'video_upload' | 'video_link' | 'hybrid';
 
 export interface NewsItemRecord {
   id: string;
@@ -93,6 +94,17 @@ export interface NewsItemRecord {
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
+  postType?: NewsPostType;
+  images?: string[];
+  imageAltTexts?: string[];
+  videoUrl?: string;
+  videoCoverUrl?: string;
+  isDraft?: boolean;
+  showInTicker?: boolean;
+  sortOrder?: number;
+  publishedAt?: string | null;
+  scheduledAt?: string | null;
+  category?: string;
 }
 
 export interface CommentLessonContext {

@@ -6,7 +6,7 @@ import {
   rgbToHex,
   rgbToHsl,
 } from '../../utils/studentToolsLogic';
-import { useCopyState } from './ToolShell';
+import { ToolAlert, useCopyState } from './ToolShell';
 
 export const ColorTool: React.FC = () => {
   const [hexInput, setHexInput] = useState('#4f46e5');
@@ -46,9 +46,9 @@ export const ColorTool: React.FC = () => {
   }, [hexInput, bgHexInput]);
 
   return (
-    <div className="clay-card p-4 sm:p-6 space-y-4">
+    <div className="clay-card p-3.5 sm:p-6 space-y-4">
       <div
-        className="w-full h-24 rounded-2xl clay-inset border border-white/80 transition-colors"
+        className="w-full h-20 sm:h-24 rounded-2xl clay-inset border border-white/80 transition-colors"
         style={{ backgroundColor: colorInfo ? colorInfo.hex : '#4f46e5' }}
       />
 
@@ -58,7 +58,7 @@ export const ColorTool: React.FC = () => {
           aria-label="اختيار اللون"
           value={colorInfo ? colorInfo.hex : '#4f46e5'}
           onChange={(e) => setHexInput(e.target.value)}
-          className="w-14 h-12 rounded-2xl cursor-pointer border-0 bg-transparent p-0 shrink-0"
+          className="w-12 sm:w-14 h-12 rounded-2xl cursor-pointer border-0 bg-transparent p-0 shrink-0"
         />
         <input
           type="text"
@@ -66,19 +66,17 @@ export const ColorTool: React.FC = () => {
           onChange={(e) => setHexInput(e.target.value)}
           spellCheck={false}
           placeholder="#4f46e5"
-          className="flex-1 min-h-[48px] px-4 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-indigo-400"
+          className="flex-1 min-w-0 min-h-[48px] px-3.5 sm:px-4 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-indigo-400"
         />
       </div>
 
       {!colorInfo && (
-        <div className="bg-rose-50 text-rose-700 px-3.5 py-2.5 rounded-xl text-xs font-bold font-ios">
-          أدخل كود HEX صحيحًا مثل #4f46e5 أو #fff
-        </div>
+        <ToolAlert tone="error">أدخل كود HEX صحيحًا مثل #4f46e5 أو #fff</ToolAlert>
       )}
 
       {colorInfo && (
-        <>
-          <div className="space-y-2">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <div className="space-y-3 min-w-0">
             <span className="text-xs font-bold font-ios text-slate-600 block">
               القيم (اضغط للنسخ)
             </span>
@@ -88,45 +86,68 @@ export const ColorTool: React.FC = () => {
                   key={key}
                   type="button"
                   onClick={() => void triggerCopy(val, key)}
-                  className="w-full clay-inset px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-3 text-left cursor-pointer hover:ring-1 hover:ring-indigo-300"
+                  className="w-full clay-inset px-3.5 py-2.5 rounded-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-3 text-left cursor-pointer hover:ring-1 hover:ring-indigo-300 min-w-0"
                 >
-                  <span className="text-[11px] font-mono font-bold text-slate-500 shrink-0">
-                    {key}
-                  </span>
-                  <span dir="ltr" className="font-mono text-xs text-slate-900 truncate">
+                  <div className="flex items-center justify-between gap-2 w-full sm:w-auto">
+                    <span className="text-[11px] font-mono font-bold text-slate-500 shrink-0">
+                      {key}
+                    </span>
+                    <span className="text-[11px] font-ios font-bold text-indigo-600 shrink-0 sm:hidden">
+                      {copiedKey === key ? 'تم النسخ' : 'نسخ'}
+                    </span>
+                  </div>
+                  <span dir="ltr" className="font-mono text-xs text-slate-900 break-all sm:truncate min-w-0">
                     {val}
                   </span>
-                  <span className="text-[11px] font-ios font-bold text-indigo-600 shrink-0">
+                  <span className="hidden sm:inline text-[11px] font-ios font-bold text-indigo-600 shrink-0">
                     {copiedKey === key ? 'تم النسخ' : 'نسخ'}
                   </span>
                 </button>
               ))}
             </div>
+
+            <div className="space-y-1.5 pt-1">
+              <span className="text-xs font-bold font-ios text-slate-600 block">
+                درجات اللون (اضغط لاختيار الدرجة)
+              </span>
+              <div className="flex rounded-2xl overflow-hidden h-12 clay-inset" dir="ltr">
+                {colorInfo.shades.map((shade) => (
+                  <button
+                    key={shade}
+                    type="button"
+                    title={shade}
+                    onClick={() => setHexInput(shade)}
+                    className="flex-1 min-w-0 h-full cursor-pointer transition-transform hover:scale-y-105"
+                    style={{ backgroundColor: shade }}
+                  />
+                ))}
+              </div>
+            </div>
           </div>
 
-          <div className="space-y-2.5 pt-2 border-t border-slate-200/70">
+          <div className="space-y-2.5 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-200/70 min-w-0">
             <span className="text-xs font-bold font-ios text-slate-600 block">
               فحص التباين (WCAG)
             </span>
-            <div className="flex items-center gap-2.5" dir="ltr">
+            <div className="flex flex-wrap items-center gap-2" dir="ltr">
               <span className="text-xs font-bold font-ios text-slate-500 shrink-0">الخلفية</span>
               <input
                 type="color"
                 aria-label="اختيار لون الخلفية"
                 value={colorInfo.bgHex}
                 onChange={(e) => setBgHexInput(e.target.value)}
-                className="w-12 h-11 rounded-xl cursor-pointer border-0 bg-transparent p-0 shrink-0"
+                className="w-11 h-11 rounded-xl cursor-pointer border-0 bg-transparent p-0 shrink-0"
               />
               <input
                 type="text"
                 value={bgHexInput}
                 onChange={(e) => setBgHexInput(e.target.value)}
-                className="flex-1 min-h-[44px] px-4 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
+                className="flex-1 min-w-[120px] min-h-[44px] px-3.5 rounded-2xl clay-inset font-mono text-sm font-bold text-slate-900 outline-none"
               />
             </div>
 
             <div
-              className="rounded-2xl p-4 text-center font-black text-lg clay-inset transition-colors"
+              className="rounded-2xl p-4 text-center font-black text-base sm:text-lg clay-inset transition-colors"
               style={{
                 backgroundColor: colorInfo.bgHex,
                 color: colorInfo.hex,
@@ -135,7 +156,7 @@ export const ColorTool: React.FC = () => {
               Aa نص تجريبي لاختبار الوضوح
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs font-ios">
+            <div className="grid grid-cols-2 gap-2 text-center text-xs font-ios">
               <div className="clay-inset p-2.5 rounded-xl">
                 <div className="font-mono font-black text-slate-900">
                   {colorInfo.ratio.toFixed(2)}:1
@@ -174,25 +195,7 @@ export const ColorTool: React.FC = () => {
               </div>
             </div>
           </div>
-
-          <div className="space-y-1.5">
-            <span className="text-xs font-bold font-ios text-slate-600 block">
-              درجات اللون (اضغط لاختيار الدرجة)
-            </span>
-            <div className="flex rounded-2xl overflow-hidden h-12 clay-inset" dir="ltr">
-              {colorInfo.shades.map((shade) => (
-                <button
-                  key={shade}
-                  type="button"
-                  title={shade}
-                  onClick={() => setHexInput(shade)}
-                  className="flex-1 h-full cursor-pointer transition-transform hover:scale-y-105"
-                  style={{ backgroundColor: shade }}
-                />
-              ))}
-            </div>
-          </div>
-        </>
+        </div>
       )}
     </div>
   );

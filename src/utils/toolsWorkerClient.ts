@@ -7,17 +7,55 @@ import {
 } from './studentToolsLogic';
 
 let workerInstance: Worker | null = null;
+let idleTerminateTimer: number | null = null;
 let nextRequestId = 1;
+
+const WORKER_IDLE_TTL_MS = 45_000;
 
 const pending = new Map<
   number,
   { resolve: (val: unknown) => void; reject: (err: Error) => void }
 >();
 
+function clearIdleTerminateTimer(): void {
+  if (idleTerminateTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(idleTerminateTimer);
+    idleTerminateTimer = null;
+  }
+}
+
+export function terminateToolsWorker(): void {
+  clearIdleTerminateTimer();
+  for (const [, slot] of pending) {
+    slot.reject(new Error('Worker terminated'));
+  }
+  pending.clear();
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore terminate error
+    }
+    workerInstance = null;
+  }
+}
+
+function scheduleIdleTerminate(): void {
+  clearIdleTerminateTimer();
+  if (typeof window === 'undefined' || pending.size > 0 || !workerInstance) return;
+  idleTerminateTimer = window.setTimeout(() => {
+    idleTerminateTimer = null;
+    if (pending.size === 0) {
+      terminateToolsWorker();
+    }
+  }, WORKER_IDLE_TTL_MS);
+}
+
 function getToolsWorker(): Worker | null {
   if (typeof window === 'undefined' || typeof Worker === 'undefined') {
     return null;
   }
+  clearIdleTerminateTimer();
   if (!workerInstance) {
     try {
       workerInstance = new Worker(new URL('../workers/toolsWorker.ts', import.meta.url), {
@@ -33,14 +71,10 @@ function getToolsWorker(): Worker | null {
         } else {
           slot.reject(new Error(error || 'Worker task failed'));
         }
+        scheduleIdleTerminate();
       };
       workerInstance.onerror = () => {
-        for (const [, slot] of pending) {
-          slot.reject(new Error('Worker error'));
-        }
-        pending.clear();
-        workerInstance?.terminate();
-        workerInstance = null;
+        terminateToolsWorker();
       };
     } catch {
       workerInstance = null;
@@ -64,6 +98,7 @@ function dispatchWorkerTask<T>(payload: Record<string, unknown>, syncFallback: (
       worker.postMessage({ id, ...payload });
     } catch {
       pending.delete(id);
+      scheduleIdleTerminate();
       resolve(syncFallback());
     }
   });

@@ -51,6 +51,7 @@ import {
   searchSharedJavaCatalog,
 } from '../utils/sharedCurriculumView';
 import { recordDailyActivity } from '../utils/streak';
+import { useAuth } from '../context/AuthContext';
 
 interface SolutionsLibraryProps {
   chapters: Chapter[];
@@ -83,6 +84,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
   onAskIdris,
   competitionMode = false,
 }) => {
+  const { user } = useAuth();
   const [currentChapterIdx, setCurrentChapterIdx] = useState(0);
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [questionSearch, setQuestionSearch] = useState('');
@@ -376,7 +378,14 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
       if (onCopyTrigger) {
         onCopyTrigger();
       }
-      recordDailyActivity();
+      recordDailyActivity(user?.id);
+      void api.trackEvent({
+        eventType: 'question_open',
+        grade: academicGrade,
+        section: activeSection,
+        chapterNum,
+        query: questionTitle.slice(0, 60),
+      });
 
       try {
         const saved = await api.recordQuestionCopy({
@@ -409,7 +418,7 @@ export const SolutionsLibrary: React.FC<SolutionsLibraryProps> = ({
         });
       }
     },
-    [academicGrade, activeSection, applyStats, onCopyTrigger, loadStats]
+    [academicGrade, activeSection, applyStats, onCopyTrigger, loadStats, user?.id]
   );
 
   const handleJumpToPopularQuestion = (item: QuestionStatsResponse['topQuestions'][number]) => {

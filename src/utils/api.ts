@@ -222,29 +222,62 @@ export interface AdminAnalyticsResponse {
   from: string;
   to: string;
   trackingStartedAt: string;
+  lastUpdatedAt?: string;
   visitors: {
     uniqueVisitors: number;
     prevUniqueVisitors: number;
     totalVisits: number;
     prevTotalVisits: number;
     sessions: number;
+    explicitSessions?: number;
+    avgSessionDurationMs?: number | null;
   };
   users: {
     totalRegistered: number;
     newInPeriod: number;
     prevNewInPeriod: number;
     activeUsers: number;
+    dau?: number;
+    wau?: number;
+    mau?: number;
     completedSubscribers: number;
     totalOrders: number;
   };
   library: {
     opens: number;
+    questionOpens?: number;
     searches: number;
     zeroResultSearches: number;
     totalCopies: number;
     topLevels: Array<{ grade: string; section: string; chapterNum: number; views: number }>;
     topSearchTerms: Array<{ query: string; count: number; zeroResults: number }>;
   };
+  studentTools?: {
+    totalUses: number;
+    breakdown: Array<{ toolKey: string; count: number }>;
+  };
+  idris?: {
+    totalChats: number;
+  };
+  booksActivity?: {
+    views: number;
+    downloads: number;
+  };
+  contentSummary?: {
+    publishedBooksCount: number;
+    totalBooksCount: number;
+    totalBookDownloads: number;
+    publishedNewsCount: number;
+    totalNewsCount: number;
+    activePushSubscribers: number;
+    notificationsSent: number;
+  };
+  gradeDistribution?: {
+    bac1: number;
+    bac2: number;
+    unclassified: number;
+  };
+  sectionDistribution?: Array<{ sectionKey: string; count: number }>;
   tool: {
     totalRuns: number;
     succeededRuns: number;
@@ -262,12 +295,25 @@ export interface AdminAnalyticsResponse {
     totalComments: number;
     totalPollVotes: number;
   };
+  recentEvents?: Array<{
+    eventType: string;
+    path: string | null;
+    query: string | null;
+    grade: string | null;
+    section: string | null;
+    createdAt: string;
+  }>;
   timeline: Array<{
     day: string;
     visits: number;
     uniqueVisitors: number;
+    sessions?: number;
+    activeUsers?: number;
     libraryOpens: number;
     searches: number;
+    toolUses?: number;
+    idrisChats?: number;
+    newUsers?: number;
   }>;
   dbStatus?: DbStatusState;
   dbError?: string | null;
@@ -652,13 +698,14 @@ async function apiFetch<T>(url: string, init?: RequestInit & { timeoutMs?: numbe
 
     if (!response.ok) {
       const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+      const errCode = obj && typeof obj.code === 'string' ? obj.code : '';
       const rawErrMsg =
         obj && typeof obj.reply === 'string'
           ? obj.reply
           : obj && typeof obj.error === 'string'
           ? obj.error
           : `حدث خطأ غير متوقع (${response.status}).`;
-      const classified = classifyApiError(response.status, rawErrMsg);
+      const classified = classifyApiError({ status: response.status, code: errCode, message: rawErrMsg });
       const userFriendly =
         obj && typeof obj.reply === 'string'
           ? obj.reply
@@ -745,11 +792,14 @@ export const api = {
     const ANALYTICS_DEDUPE_STORAGE_KEY = 'crovo_recent_events_v1';
 
     const getWindowMs = (eventType: string): number => {
-      if (eventType === 'page_view' || eventType === 'library_open' || eventType === 'tool_view') {
+      if (eventType === 'page_view' || eventType === 'library_open' || eventType === 'tool_view' || eventType === 'session_start') {
         return 30 * 60_000;
       }
-      if (eventType === 'level_view') return 5 * 60_000;
-      if (eventType === 'library_search') return 2 * 60_000;
+      if (eventType === 'level_view' || eventType === 'student_tool_use') return 5 * 60_000;
+      if (eventType === 'library_search' || eventType === 'session_heartbeat') return 2 * 60_000;
+      if (eventType === 'question_open' || eventType === 'idris_chat' || eventType === 'book_view' || eventType === 'book_download') {
+        return 15_000;
+      }
       return 60_000;
     };
 
@@ -782,7 +832,19 @@ export const api = {
     };
 
     return async (payload: {
-      eventType: 'page_view' | 'library_open' | 'level_view' | 'library_search' | 'tool_view';
+      eventType:
+        | 'page_view'
+        | 'library_open'
+        | 'level_view'
+        | 'library_search'
+        | 'tool_view'
+        | 'session_start'
+        | 'session_heartbeat'
+        | 'question_open'
+        | 'student_tool_use'
+        | 'idris_chat'
+        | 'book_view'
+        | 'book_download';
       sessionId?: string;
       path?: string;
       grade?: AcademicGrade;
@@ -790,6 +852,7 @@ export const api = {
       chapterNum?: number;
       query?: string;
       resultsCount?: number;
+      durationMs?: number;
     }) => {
       const windowMs = getWindowMs(payload.eventType);
       const bucket = Math.floor(Date.now() / windowMs);
@@ -1162,10 +1225,12 @@ export const api = {
       };
     }>('/api/admin/overview'),
 
-  adminAnalytics: (range = '7d', from?: string, to?: string) => {
+  adminAnalytics: (range = '7d', from?: string, to?: string, activityType?: string, refresh = false) => {
     const params = new URLSearchParams({ range });
     if (from) params.set('from', from);
     if (to) params.set('to', to);
+    if (activityType) params.set('activityType', activityType);
+    if (refresh) params.set('refresh', '1');
     return apiFetch<AdminAnalyticsResponse>(`/api/admin/analytics?${params.toString()}`);
   },
 
@@ -1223,6 +1288,13 @@ export const api = {
   adminUserActivity: (id: string) =>
     apiFetch<{
       user: AdminUserItem;
+      summary?: {
+        sessionCount: number;
+        idrisActivityCount: number;
+        toolsUsed: string[];
+        recentLessonsCount: number;
+        lastSeenAt: string | null;
+      };
       reviews: Array<{ id: string; content: string; rating: number; status: string; createdAt: string }>;
       votes: Array<{ pollId: string; question: string; optionKey: string; createdAt: string }>;
       orders: Array<{ id: string; orderCode: string; platformLabel: string; finalPrice: number; status: string; createdAt: string }>;
@@ -1369,7 +1441,11 @@ export const api = {
     displaySeconds: number;
     startsAt?: string | null;
     endsAt?: string | null;
+    publishedAt?: string | null;
     isActive: boolean;
+    isDraft?: boolean;
+    showInTicker?: boolean;
+    sortOrder?: number;
   }) =>
     apiFetch<{ ok: boolean; item: NewsItemRecord }>('/api/admin/news', {
       method: 'POST',
@@ -1387,7 +1463,11 @@ export const api = {
       displaySeconds: number;
       startsAt: string | null;
       endsAt: string | null;
+      publishedAt: string | null;
       isActive: boolean;
+      isDraft: boolean;
+      showInTicker: boolean;
+      sortOrder: number;
     }>
   ) =>
     apiFetch<{ ok: boolean; item: NewsItemRecord }>(`/api/admin/news/${encodeURIComponent(id)}`, {
@@ -1403,11 +1483,118 @@ export const api = {
   adminBooks: () =>
     apiFetch<{
       books: BookItem[];
+      r2Configured?: boolean;
       quotaDegraded?: boolean;
       dbStatus?: DbStatusState;
       dbError?: string | null;
       staleSnapshot?: boolean;
     }>('/api/admin/books'),
+
+  adminUploadBookPdf: async (
+    file: File,
+    onProgress?: (pct: number) => void,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; pdfUrl: string; r2Key: string; sizeBytes: number }> => {
+    const idToken = await getFirebaseIdToken();
+    const visitorToken = readStorage(VISITOR_TOKEN_STORAGE_KEY);
+
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new ApiError('تم إلغاء رفع الملف.', 499, false, 'timeout_error', false));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/admin/books/upload-pdf', true);
+      xhr.withCredentials = true;
+      xhr.timeout = 180_000;
+      xhr.setRequestHeader('Content-Type', 'application/pdf');
+      if (visitorToken) xhr.setRequestHeader('X-Crovo-Visitor', visitorToken);
+      if (idToken) xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+
+      const cleanupAbort = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        xhr.abort();
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.max(0, Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+          onProgress?.(pct);
+        }
+      };
+
+      xhr.onload = () => {
+        cleanupAbort();
+        let data: Record<string, unknown> | null = null;
+        try {
+          data = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data && typeof data.pdfUrl === 'string') {
+          onProgress?.(100);
+          resolve({
+            ok: true,
+            pdfUrl: data.pdfUrl,
+            r2Key: typeof data.r2Key === 'string' ? data.r2Key : '',
+            sizeBytes: typeof data.sizeBytes === 'number' ? data.sizeBytes : file.size,
+          });
+          return;
+        }
+        const rawMsg =
+          (data && typeof data.error === 'string' && data.error) ||
+          (xhr.status === 413
+            ? 'حجم ملف PDF يتجاوز الحد المسموح على الخادم.'
+            : `تعذر رفع ملف PDF إلى الخادم (${xhr.status}).`);
+        const classified = classifyApiError({
+          status: xhr.status || 500,
+          code: data && typeof data.code === 'string' ? data.code : '',
+          message: rawMsg,
+        });
+        reject(
+          new ApiError(
+            rawMsg || classified.userMessage,
+            xhr.status || 500,
+            Boolean(data?.requiresAuth),
+            classified.kind,
+            classified.retryable
+          )
+        );
+      };
+
+      xhr.onerror = () => {
+        cleanupAbort();
+        const classified = classifyApiError(0, 'Network error while uploading PDF');
+        reject(new ApiError(classified.userMessage, 0, false, classified.kind, true));
+      };
+
+      xhr.ontimeout = () => {
+        cleanupAbort();
+        reject(
+          new ApiError(
+            'انتهت مهلة رفع ملف PDF. تحقّق من سرعة الاتصال وحاول مرة أخرى.',
+            408,
+            false,
+            'timeout_error',
+            true
+          )
+        );
+      };
+
+      xhr.onabort = () => {
+        cleanupAbort();
+        reject(new ApiError('تم إلغاء رفع الملف.', 499, false, 'timeout_error', false));
+      };
+
+      xhr.send(file);
+    });
+  },
 
   adminCreateBook: (payload: {
     title: string;
@@ -1423,6 +1610,7 @@ export const api = {
   }) =>
     apiFetch<{ ok: boolean; item: BookItem }>('/api/admin/books', {
       method: 'POST',
+      timeoutMs: 60000,
       body: JSON.stringify(payload),
     }),
 
@@ -1443,6 +1631,7 @@ export const api = {
   ) =>
     apiFetch<{ ok: boolean; item: BookItem }>(`/api/admin/books/${encodeURIComponent(id)}`, {
       method: 'PATCH',
+      timeoutMs: 60000,
       body: JSON.stringify(payload),
     }),
 
@@ -1830,13 +2019,14 @@ export const api = {
           modelUsed: typeof obj.modelUsed === 'string' ? obj.modelUsed : undefined,
         };
       }
+      const errCode = obj && typeof obj.code === 'string' ? obj.code : '';
       const rawErrMsg =
         obj && typeof obj.reply === 'string'
           ? obj.reply
           : obj && typeof obj.error === 'string'
           ? obj.error
           : `حدث خطأ غير متوقع (${response.status}).`;
-      const classified = classifyApiError(response.status, rawErrMsg);
+      const classified = classifyApiError({ status: response.status, code: errCode, message: rawErrMsg });
       const userFriendly =
         obj && typeof obj.reply === 'string'
           ? obj.reply
@@ -1899,11 +2089,12 @@ export const api = {
       }
       if (eventName === 'error') {
         const errStatus = typeof parsed.status === 'number' ? parsed.status : 503;
+        const errCode = typeof parsed.code === 'string' ? parsed.code : '';
         const msg =
           (typeof parsed.reply === 'string' && parsed.reply) ||
           (typeof parsed.error === 'string' && parsed.error) ||
           'تعذر الحصول على رد من المدرس الذكي حالياً.';
-        const classified = classifyApiError(errStatus, msg);
+        const classified = classifyApiError({ status: errStatus, code: errCode, message: msg });
         throw new ApiError(msg, errStatus, false, classified.kind, classified.retryable);
       }
     };

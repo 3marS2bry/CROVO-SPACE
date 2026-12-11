@@ -117,7 +117,7 @@ export async function uploadBase64DataUrlToR2(
   if (!bucket) {
     throw new R2UnavailableError();
   }
-  const { contentType, bytes } = decodeBase64DataUrl(dataUrl, options?.maxBytes ?? 10 * 1024 * 1024);
+  const { contentType, bytes } = decodeBase64DataUrl(dataUrl, options?.maxBytes ?? 50 * 1024 * 1024);
   const ext = mimeToExtension(contentType);
   const safePrefix = keyPrefix.replace(/^\/+|\/+$/g, '');
   const key = options?.explicitKey && isValidR2Key(options.explicitKey)

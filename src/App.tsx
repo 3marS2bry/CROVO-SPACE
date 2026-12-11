@@ -9,7 +9,6 @@ import { PromoTopBanner } from './components/PromoTopBanner';
 import { HeroSection } from './components/HeroSection';
 import { HeroPromoSection } from './components/HeroPromoSection';
 import { SolutionsLibrary } from './components/SolutionsLibrary';
-import { PollSection } from './components/PollSection';
 import { NotificationPrompt } from './components/NotificationPrompt';
 import { CopyAdBanner } from './components/CopyAdBanner';
 import { ContactFooter } from './components/ContactFooter';
@@ -31,6 +30,9 @@ import { NewsTickerBar } from './components/NewsTickerBar';
 import { BreakingNewsAlert } from './components/BreakingNewsAlert';
 import { NewsPage } from './components/NewsPage';
 import { BooksLibraryPage } from './components/BooksLibraryPage';
+import { NotificationCenterModal } from './components/NotificationCenterModal';
+import { getUnreadNotificationCount } from './utils/notificationStore';
+import { getUnreadNewsCount } from './utils/newsReadStore';
 import { AcademicGrade, Chapter, NewsItemRecord, SectionType } from './types';
 import { api, ApiError, PublicConfig } from './utils/api';
 import {
@@ -63,37 +65,62 @@ import {
   PostWhatsAppReviewState,
 } from './utils/orderDraft';
 import { OFFICIAL_WHATSAPP_DIGITS, resolveActiveWhatsappDigits } from './config/contact';
+import { isValidToolId } from './utils/studentToolsCatalog';
+
+import {
+  attemptStaleAssetRecoveryReload,
+  getResolvedModule,
+  isLowBandwidthOrConstrainedDevice,
+  loadModuleWithRetry,
+} from './utils/chunkRecovery';
 
 function lazyWithRetry<T extends React.ComponentType<any>>(
+  key: string,
   importer: () => Promise<{ default: T }>,
   devModulePath?: string
-): React.LazyExoticComponent<T> {
-  return lazy(async () => {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        if (attempt > 0 && import.meta.env.DEV && devModulePath) {
-          const bustUrl = `${devModulePath}?retry=${Date.now()}_${attempt}`;
-          const mod = (await import(/* @vite-ignore */ bustUrl)) as Record<string, unknown>;
-          const exported = (mod.default ||
-            Object.values(mod).find((v) => typeof v === 'function')) as T | undefined;
-          if (exported) return { default: exported };
-        }
-        return await importer();
-      } catch (err) {
-        lastError = err;
-        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
-      }
+): React.FC<React.ComponentProps<T>> {
+  let innerLazy = lazy(() =>
+    loadModuleWithRetry(key, importer, {
+      devModulePath,
+      phase: 'route',
+      maxAttempts: 3,
+      allowStaleReload: true,
+    })
+  );
+  let lastRetryToken = 0;
+
+  return function RetryableRouteComponent(props: React.ComponentProps<T>) {
+    const [retryToken, setRetryToken] = useState(0);
+    const cached = getResolvedModule<{ default: T }>(key);
+    if (cached) {
+      const Resolved = cached.default;
+      return <Resolved {...props} />;
     }
-    throw lastError;
-  });
+    if (retryToken !== lastRetryToken) {
+      lastRetryToken = retryToken;
+      innerLazy = lazy(() =>
+        loadModuleWithRetry(key, importer, {
+          devModulePath,
+          phase: 'route',
+          maxAttempts: 3,
+          allowStaleReload: true,
+        })
+      );
+    }
+    const Comp = innerLazy;
+    return (
+      <LazyErrorBoundary key={retryToken} onRetry={() => setRetryToken((t) => t + 1)}>
+        <Comp {...props} />
+      </LazyErrorBoundary>
+    );
+  };
 }
 
 class LazyErrorBoundary extends React.Component<
-  { children: React.ReactNode },
+  { children: React.ReactNode; onRetry?: () => void },
   { hasError: boolean }
 > {
-  constructor(props: { children: React.ReactNode }) {
+  constructor(props: { children: React.ReactNode; onRetry?: () => void }) {
     super(props);
     this.state = { hasError: false };
   }
@@ -113,14 +140,17 @@ class LazyErrorBoundary extends React.Component<
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => this.setState({ hasError: false })}
+                onClick={() => {
+                  this.setState({ hasError: false });
+                  this.props.onRetry?.();
+                }}
                 className="clay-apple-blue px-5 py-2.5 rounded-2xl text-xs font-bold text-white cursor-pointer"
               >
                 إعادة المحاولة
               </button>
               <button
                 type="button"
-                onClick={() => window.location.reload()}
+                onClick={() => void attemptStaleAssetRecoveryReload('route-manual-reload')}
                 className="clay-btn px-5 py-2.5 rounded-2xl text-xs font-bold text-indigo-600 cursor-pointer"
               >
                 إعادة تحميل الصفحة
@@ -134,33 +164,55 @@ class LazyErrorBoundary extends React.Component<
   }
 }
 
-// Lazy-loaded secondary views and modals with automatic cache-busting retry
+// Lazy-loaded secondary views and modals with automatic cache-busting & non-sticky retry
+const loadToolDetailsPage = () =>
+  import('./components/ToolDetailsPage').then((m) => ({ default: m.ToolDetailsPage }));
+const loadStudentToolsPage = () =>
+  import('./components/tools/StudentToolsPage').then((m) => ({ default: m.StudentToolsPage }));
+const loadAdminDashboard = () =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }));
+const loadSubscriptionModal = () =>
+  import('./components/SubscriptionModal').then((m) => ({ default: m.SubscriptionModal }));
+const loadQuranPlayer = () =>
+  import('./components/QuranPlayer').then((m) => ({ default: m.QuranPlayer }));
+const loadReturnReviewPrompt = () =>
+  import('./components/ReturnReviewPrompt').then((m) => ({ default: m.ReturnReviewPrompt }));
+const loadIdrisTutorModal = () =>
+  import('./components/IdrisTutorModal').then((m) => ({ default: m.IdrisTutorModal }));
+
 const ToolDetailsPage = lazyWithRetry(
-  () => import('./components/ToolDetailsPage').then((m) => ({ default: m.ToolDetailsPage })),
+  'route:toolDetails',
+  loadToolDetailsPage,
   '/src/components/ToolDetailsPage.tsx'
 );
 const StudentToolsPage = lazyWithRetry(
-  () => import('./components/tools/StudentToolsPage').then((m) => ({ default: m.StudentToolsPage })),
+  'route:tools',
+  loadStudentToolsPage,
   '/src/components/tools/StudentToolsPage.tsx'
 );
 const AdminDashboard = lazyWithRetry(
-  () => import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard })),
+  'route:admin',
+  loadAdminDashboard,
   '/src/components/AdminDashboard.tsx'
 );
 const SubscriptionModal = lazyWithRetry(
-  () => import('./components/SubscriptionModal').then((m) => ({ default: m.SubscriptionModal })),
+  'modal:subscription',
+  loadSubscriptionModal,
   '/src/components/SubscriptionModal.tsx'
 );
 const QuranPlayer = lazyWithRetry(
-  () => import('./components/QuranPlayer').then((m) => ({ default: m.QuranPlayer })),
+  'modal:quran',
+  loadQuranPlayer,
   '/src/components/QuranPlayer.tsx'
 );
 const ReturnReviewPrompt = lazyWithRetry(
-  () => import('./components/ReturnReviewPrompt').then((m) => ({ default: m.ReturnReviewPrompt })),
+  'modal:review',
+  loadReturnReviewPrompt,
   '/src/components/ReturnReviewPrompt.tsx'
 );
 const IdrisTutorModal = lazyWithRetry(
-  () => import('./components/IdrisTutorModal').then((m) => ({ default: m.IdrisTutorModal })),
+  'route:idris',
+  loadIdrisTutorModal,
   '/src/components/IdrisTutorModal.tsx'
 );
 
@@ -187,6 +239,13 @@ function resolveInitialView(): AppView {
   return 'library';
 }
 
+function resolveToolWorkspaceOpen(): boolean {
+  if (typeof window === 'undefined') return false;
+  const match = window.location.pathname.match(/^\/tools\/([a-z0-9-]+)\/?$/i);
+  if (!match) return false;
+  return isValidToolId(match[1].toLowerCase());
+}
+
 const SectionSkeleton: React.FC = () => (
   <div className="max-w-5xl mx-auto px-3 sm:px-6 my-6">
     <div className="clay-card p-6 h-40 animate-pulse bg-white/75" />
@@ -197,6 +256,7 @@ function AppContent() {
   const { user, isAuthModalOpen, openAuthModal } = useAuth();
   const { isOpen: isTelegramModalOpen } = useTelegramModal();
   const [activeView, setActiveView] = useState<AppView>(resolveInitialView);
+  const [isToolWorkspaceOpen, setIsToolWorkspaceOpen] = useState<boolean>(resolveToolWorkspaceOpen);
   const [toolsNavNonce, setToolsNavNonce] = useState(0);
   const [isWelcomeModalOpen, setIsWelcomeModalOpen] = useState(false);
   const [idrisContext, setIdrisContext] = useState<IdrisContextPayload | null>(null);
@@ -205,6 +265,21 @@ function AppContent() {
   );
 
   const [siteConfig, setSiteConfig] = useState<PublicConfig | null>(() => getCachedConfig());
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(() =>
+    getUnreadNotificationCount(user?.id)
+  );
+
+  useEffect(() => {
+    const handleNotifUpdate = () => setUnreadNotifCount(getUnreadNotificationCount(user?.id));
+    handleNotifUpdate();
+    window.addEventListener('crovo_notifications_updated', handleNotifUpdate);
+    window.addEventListener('storage', handleNotifUpdate);
+    return () => {
+      window.removeEventListener('crovo_notifications_updated', handleNotifUpdate);
+      window.removeEventListener('storage', handleNotifUpdate);
+    };
+  }, [user?.id]);
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(() => {
     const cached = getCachedConfig();
     if (cached?.serverTime) {
@@ -263,17 +338,31 @@ function AppContent() {
 
   // Idle-preload secondary lazy views (StudentToolsPage, ToolDetailsPage, SubscriptionModal) so switching pages is instantaneous
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const preloadPages = () => {
-      void import('./components/tools/StudentToolsPage').catch(() => {});
-      void import('./components/ToolDetailsPage').catch(() => {});
-      void import('./components/SubscriptionModal').catch(() => {});
+    if (typeof window === 'undefined' || isLowBandwidthOrConstrainedDevice()) return;
+    let cancelled = false;
+    const preloadPages = async () => {
+      const jobs: Array<[string, () => Promise<{ default: React.ComponentType<any> }>, string]> = [
+        ['route:tools', loadStudentToolsPage, '/src/components/tools/StudentToolsPage.tsx'],
+        ['route:toolDetails', loadToolDetailsPage, '/src/components/ToolDetailsPage.tsx'],
+        ['modal:subscription', loadSubscriptionModal, '/src/components/SubscriptionModal.tsx'],
+      ];
       if (activeView === 'admin') {
-        void import('./components/AdminDashboard').catch(() => {});
+        jobs.push(['route:admin', loadAdminDashboard, '/src/components/AdminDashboard.tsx']);
+      }
+      for (const [key, loader, devPath] of jobs) {
+        if (cancelled) return;
+        await loadModuleWithRetry(key, loader, {
+          devModulePath: devPath,
+          phase: 'preload',
+          maxAttempts: 2,
+        }).catch(() => {});
       }
     };
-    const timer = window.setTimeout(preloadPages, 350);
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(() => void preloadPages(), 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [activeView]);
 
   useEffect(() => {
@@ -287,11 +376,29 @@ function AppContent() {
 
   const [newsItems, setNewsItems] = useState<NewsItemRecord[]>(() => getCachedNews() || []);
   const [newsClockMs, setNewsClockMs] = useState<number>(() => Date.now());
+  const [newsReadTick, setNewsReadTick] = useState(0);
+  const newsSeqRef = useRef(0);
+  const gotCloudNewsRef = useRef(false);
+
+  useEffect(() => {
+    const onNewsReadUpdated = () => setNewsReadTick((t) => t + 1);
+    window.addEventListener('crovo_news_read_updated', onNewsReadUpdated);
+    window.addEventListener('storage', onNewsReadUpdated);
+    return () => {
+      window.removeEventListener('crovo_news_read_updated', onNewsReadUpdated);
+      window.removeEventListener('storage', onNewsReadUpdated);
+    };
+  }, []);
 
   const refreshNewsFromApi = useCallback(async () => {
+    const seq = ++newsSeqRef.current;
     try {
       const res = await api.getNews();
-      const next = res.news || [];
+      if (seq !== newsSeqRef.current) return;
+      const next = Array.isArray(res.news) ? res.news : [];
+      if (res.quotaDegraded && next.length === 0 && (getCachedNews()?.length || 0) > 0) {
+        return;
+      }
       setNewsItems(next);
       setFastNews(next);
     } catch {
@@ -301,12 +408,13 @@ function AppContent() {
 
   useEffect(() => {
     let cancelled = false;
-    let gotCloudSnapshot = false;
+    gotCloudNewsRef.current = false;
 
     const unsubNews = subscribeActiveNewsCloud(
       (items) => {
         if (cancelled) return;
-        gotCloudSnapshot = true;
+        gotCloudNewsRef.current = true;
+        newsSeqRef.current += 1;
         setNewsItems(items);
         setFastNews(items);
       },
@@ -315,9 +423,11 @@ function AppContent() {
       }
     );
 
-    void refreshNewsFromApi();
+    if (!gotCloudNewsRef.current) {
+      void refreshNewsFromApi();
+    }
     const pollTimer = window.setInterval(() => {
-      if (!gotCloudSnapshot) {
+      if (!gotCloudNewsRef.current) {
         void refreshNewsFromApi();
       }
     }, 45_000);
@@ -339,9 +449,9 @@ function AppContent() {
     [newsItems, newsClockMs, serverOffsetMs]
   );
 
-  const urgentNewsCount = useMemo(
-    () => activeValidNews.filter((item) => item.isUrgent).length,
-    [activeValidNews]
+  const unreadNewsCount = useMemo(
+    () => getUnreadNewsCount(activeValidNews, user?.id),
+    [activeValidNews, newsReadTick, user?.id]
   );
 
   const effectiveConfig: PublicConfig | null = React.useMemo(() => {
@@ -367,14 +477,21 @@ function AppContent() {
     applyRouteSeo(activeView);
   }, [activeView]);
 
-  // Real visit tracking (once per initial load & view switch)
+  // Real visit & session tracking (once per initial load & periodic duration heartbeat)
   const trackedInitialRef = useRef(false);
+  const sessionStartMsRef = useRef<number>(Date.now());
   useEffect(() => {
     if (trackedInitialRef.current) return;
     trackedInitialRef.current = true;
+    sessionStartMsRef.current = Date.now();
+    const initialPath = typeof window !== 'undefined' ? window.location.pathname : '/';
     api.trackEvent({
       eventType: 'page_view',
-      path: typeof window !== 'undefined' ? window.location.pathname : '/',
+      path: initialPath,
+    });
+    api.trackEvent({
+      eventType: 'session_start',
+      path: initialPath,
     });
     if (activeView === 'library') {
       api.trackEvent({ eventType: 'library_open' });
@@ -382,6 +499,35 @@ function AppContent() {
       api.trackEvent({ eventType: 'tool_view' });
     }
   }, [activeView]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const sendHeartbeat = () => {
+      if (document.visibilityState !== 'visible') return;
+      const elapsed = Math.max(5_000, Math.min(4 * 3600_000, Date.now() - sessionStartMsRef.current));
+      void api.trackEvent({
+        eventType: 'session_heartbeat',
+        path: window.location.pathname,
+        durationMs: elapsed,
+      });
+    };
+    const interval = window.setInterval(sendHeartbeat, 120_000);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        const elapsed = Math.max(5_000, Math.min(4 * 3600_000, Date.now() - sessionStartMsRef.current));
+        void api.trackEvent({
+          eventType: 'session_heartbeat',
+          path: window.location.pathname,
+          durationMs: elapsed,
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onHide);
+    };
+  }, []);
 
   const navigateToView = useCallback((view: AppView) => {
     setActiveView((prev) => {
@@ -392,6 +538,9 @@ function AppContent() {
     });
     if (view === 'tools') {
       setToolsNavNonce((n) => n + 1);
+      setIsToolWorkspaceOpen(false);
+    } else {
+      setIsToolWorkspaceOpen(false);
     }
     if (typeof window !== 'undefined') {
       const targetPath =
@@ -425,6 +574,7 @@ function AppContent() {
   useEffect(() => {
     const syncFromBrowser = () => {
       setActiveView(resolveInitialView());
+      setIsToolWorkspaceOpen(resolveToolWorkspaceOpen());
     };
     window.addEventListener('popstate', syncFromBrowser);
     window.addEventListener('hashchange', syncFromBrowser);
@@ -745,8 +895,8 @@ function AppContent() {
     xpRef.current = nextXp;
     localStorage.setItem('student_xp', String(nextXp));
     setXp(nextXp);
-    recordDailyActivity();
-  }, []);
+    recordDailyActivity(user?.id);
+  }, [user?.id]);
 
   const handleCopyTrigger = useCallback(() => {
     setCopyCount((prev) => {
@@ -825,8 +975,12 @@ function AppContent() {
     isTelegramModalOpen;
 
   return (
-    <div className="min-h-screen bg-[#EEF2F7] text-slate-800 font-['iOS15Arabic',_'Cairo',_sans-serif] flex flex-col relative selection:bg-indigo-500 selection:text-white">
-      <div className="sticky top-0 z-40 w-full">
+    <div
+      className={`${
+        activeView === 'idris' ? 'h-[100dvh] overflow-hidden' : 'min-h-screen'
+      } bg-[#EEF2F7] text-slate-800 font-['iOS15Arabic',_'Cairo',_sans-serif] flex flex-col relative selection:bg-indigo-500 selection:text-white`}
+    >
+      <div className="sticky top-0 z-40 w-full shrink-0">
         {activeView !== 'admin' && !competitionMode && (
           <div className="w-full shadow-xs">
             <PromoTopBanner
@@ -848,19 +1002,28 @@ function AppContent() {
             onSelectView={navigateToView}
             onOpenHelp={scrollToHelp}
             onOpenIdris={() => navigateToView('idris')}
+            onOpenNotifications={() => setNotificationsOpen(true)}
             xp={xp}
             level={currentLevel}
-            urgentNewsCount={urgentNewsCount}
+            unreadNewsCount={unreadNewsCount}
+            unreadNotificationCount={unreadNotifCount}
             competitionMode={competitionMode}
+            hideBottomDock={activeView === 'idris' || (activeView === 'tools' && isToolWorkspaceOpen)}
           />
         </div>
+
+        <NotificationCenterModal
+          isOpen={notificationsOpen}
+          onClose={() => setNotificationsOpen(false)}
+          onNavigateView={(v) => navigateToView(v as AppView)}
+        />
 
         {activeView !== 'admin' && (
           <NewsTickerBar items={activeValidNews} onOpenNewsPage={() => navigateToView('news')} />
         )}
       </div>
 
-      <main className="flex-1 flex flex-col">
+      <main className={activeView === 'idris' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'flex-1 flex flex-col'}>
         {activeView === 'admin' ? (
           <LazyErrorBoundary>
             <Suspense fallback={<SectionSkeleton />}>
@@ -877,6 +1040,7 @@ function AppContent() {
               <StudentToolsPage
                 onBackToLibrary={() => navigateToView('library')}
                 resetNonce={toolsNavNonce}
+                onActiveToolChange={setIsToolWorkspaceOpen}
               />
             </Suspense>
           </LazyErrorBoundary>
@@ -1025,8 +1189,6 @@ function AppContent() {
               </>
             )}
 
-            <PollSection />
-
             {!competitionMode && <CommentsSection onOpenAllReviews={openReviewsPage} />}
 
             <HelpCenterSection
@@ -1052,7 +1214,7 @@ function AppContent() {
         )}
       </main>
 
-      {activeView !== 'idris' && (
+      {activeView !== 'idris' && !(activeView === 'tools' && isToolWorkspaceOpen) && (
         <ContactFooter
           config={effectiveConfig}
           onOpenQuran={openQuranModal}

@@ -848,6 +848,45 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({ onNotice }) => {
               </button>
             </div>
 
+            {activityModal.summary && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
+                  <div className="text-slate-500">آخر ظهور</div>
+                  <div className="font-mono font-bold text-slate-900 tabular-nums mt-0.5" dir="ltr">
+                    {activityModal.summary.lastSeenAt
+                      ? activityModal.summary.lastSeenAt.replace('T', ' ').slice(0, 16)
+                      : 'غير متاح'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
+                  <div className="text-slate-500">الجلسات</div>
+                  <div className="font-mono font-bold text-indigo-700 tabular-nums mt-0.5">
+                    {activityModal.summary.sessionCount}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
+                  <div className="text-slate-500">دروس/أسئلة</div>
+                  <div className="font-mono font-bold text-slate-900 tabular-nums mt-0.5">
+                    {activityModal.summary.recentLessonsCount}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white border border-slate-200/80">
+                  <div className="text-slate-500">إدريس</div>
+                  <div className="font-mono font-bold text-indigo-700 tabular-nums mt-0.5">
+                    {activityModal.summary.idrisActivityCount}
+                  </div>
+                </div>
+                {activityModal.summary.toolsUsed.length > 0 && (
+                  <div className="col-span-2 sm:col-span-4 p-2.5 rounded-xl bg-white border border-slate-200/80">
+                    <span className="text-slate-500 ml-1">الأدوات المستخدمة:</span>
+                    <span className="font-mono font-bold text-slate-800">
+                      {activityModal.summary.toolsUsed.join(' · ')}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="p-3 rounded-xl clay-inset space-y-1.5">
               <div className="font-bold text-indigo-700">
                 السجل الكامل لنشاط المستخدم على الموقع ({activityModal.activities?.length || 0})
@@ -857,13 +896,20 @@ export const AdminUsersTab: React.FC<AdminUsersTabProps> = ({ onNotice }) => {
                   const labels: Record<string, string> = {
                     user_register: 'إنشاء الحساب',
                     user_login: 'تسجيل الدخول',
+                    session_start: 'بدء جلسة',
+                    session_heartbeat: 'استمرار جلسة',
                     page_view: 'تصفح صفحة',
                     library_open: 'فتح المكتبة',
                     level_view: 'فتح مستوى في المكتبة',
                     library_search: 'بحث داخل المكتبة',
-                    tool_view: 'فتح صفحة الأداة',
+                    question_open: 'فتح/تفاعل سؤال',
                     question_copy: 'نسخ سؤال/حل',
                     question_report: 'بلاغ عن سؤال',
+                    student_tool_use: 'استخدام أداة طالب',
+                    idris_chat: 'محادثة المدرس الذكي إدريس',
+                    book_view: 'معاينة كتاب PDF',
+                    book_download: 'تحميل كتاب PDF',
+                    tool_view: 'فتح صفحة الأداة',
                     tool_like: 'إعجاب بالأداة',
                     tool_unlike: 'إلغاء الإعجاب بالأداة',
                     comment_like: 'إعجاب بتعليق',

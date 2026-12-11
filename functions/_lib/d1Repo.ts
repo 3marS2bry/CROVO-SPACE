@@ -151,6 +151,16 @@ export async function checkD1Health(db: D1Database): Promise<{ ok: boolean; late
   };
 }
 
+export async function hasAnyTableRowsD1(
+  db: D1Database,
+  table: 'books' | 'news' | 'polls' | 'site_config'
+): Promise<boolean> {
+  const row = await d1First<{ present: number }>(
+    db.prepare(`SELECT 1 AS present FROM ${table} LIMIT 1`)
+  );
+  return row?.present === 1;
+}
+
 // ---------------------------------------------------------------------------
 // Users, Admins & User Activities
 // ---------------------------------------------------------------------------
@@ -788,11 +798,35 @@ export interface D1NewsRecord {
   displaySeconds: number;
   startsAt: string | null;
   endsAt: string | null;
+  publishedAt?: string | null;
   isActive: boolean;
+  isDraft?: boolean;
+  showInTicker?: boolean;
+  sortOrder?: number;
   createdBy: string | null;
   updatedBy: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+const newsSchemaMigrated = new WeakSet<D1Database>();
+
+async function ensureNewsExtendedColumnsD1(db: D1Database): Promise<void> {
+  if (newsSchemaMigrated.has(db)) return;
+  const alterStatements = [
+    'ALTER TABLE news ADD COLUMN show_in_ticker INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE news ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 10',
+    'ALTER TABLE news ADD COLUMN published_at TEXT',
+    'ALTER TABLE news ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0',
+  ];
+  for (const sql of alterStatements) {
+    try {
+      await db.prepare(sql).run();
+    } catch {
+      // Column already exists or SQLite read-only/legacy schema — safe to continue
+    }
+  }
+  newsSchemaMigrated.add(db);
 }
 
 function mapNewsRow(r: Record<string, unknown>): D1NewsRecord {
@@ -802,6 +836,7 @@ function mapNewsRow(r: Record<string, unknown>): D1NewsRecord {
     : 'indigo';
   const sizeRaw = String(r.size || 'md');
   const size = ['sm', 'md', 'lg'].includes(sizeRaw) ? (sizeRaw as D1NewsRecord['size']) : 'md';
+  const isDraft = Number(r.is_draft || 0) === 1;
   return {
     id: String(r.id),
     title: String(r.title || ''),
@@ -812,7 +847,11 @@ function mapNewsRow(r: Record<string, unknown>): D1NewsRecord {
     displaySeconds: Math.max(0, Math.min(600, Number(r.display_seconds || 0))),
     startsAt: typeof r.starts_at === 'string' && r.starts_at ? r.starts_at : null,
     endsAt: typeof r.ends_at === 'string' && r.ends_at ? r.ends_at : null,
-    isActive: Number(r.is_active ?? 1) === 1,
+    publishedAt: typeof r.published_at === 'string' && r.published_at ? r.published_at : null,
+    isActive: isDraft ? false : Number(r.is_active ?? 1) === 1,
+    isDraft,
+    showInTicker: r.show_in_ticker === undefined || r.show_in_ticker === null ? true : Number(r.show_in_ticker) === 1,
+    sortOrder: Math.max(0, Number(r.sort_order ?? 10)),
     createdBy: typeof r.created_by === 'string' ? r.created_by : null,
     updatedBy: typeof r.updated_by === 'string' ? r.updated_by : null,
     createdAt: String(r.created_at || ''),
@@ -821,14 +860,16 @@ function mapNewsRow(r: Record<string, unknown>): D1NewsRecord {
 }
 
 export async function listNewsD1(db: D1Database, activeOnly: boolean): Promise<D1NewsRecord[]> {
+  await ensureNewsExtendedColumnsD1(db);
   const sql = activeOnly
-    ? 'SELECT * FROM news WHERE is_active = 1 ORDER BY is_urgent DESC, created_at DESC LIMIT 80'
-    : 'SELECT * FROM news ORDER BY created_at DESC LIMIT 200';
+    ? 'SELECT * FROM news WHERE is_active = 1 AND COALESCE(is_draft, 0) = 0 ORDER BY COALESCE(sort_order, 10) ASC, created_at DESC LIMIT 80'
+    : 'SELECT * FROM news ORDER BY COALESCE(sort_order, 10) ASC, created_at DESC LIMIT 200';
   const rows = await d1All<Record<string, unknown>>(db.prepare(sql));
   return rows.map(mapNewsRow);
 }
 
 export async function getNewsByIdD1(db: D1Database, id: string): Promise<D1NewsRecord | null> {
+  await ensureNewsExtendedColumnsD1(db);
   const row = await d1First<Record<string, unknown>>(
     db.prepare('SELECT * FROM news WHERE id = ? LIMIT 1').bind(id)
   );
@@ -836,13 +877,19 @@ export async function getNewsByIdD1(db: D1Database, id: string): Promise<D1NewsR
 }
 
 export async function upsertNewsD1(db: D1Database, item: D1NewsRecord): Promise<void> {
+  await ensureNewsExtendedColumnsD1(db);
+  const isDraftFlag = item.isDraft ? 1 : 0;
+  const isActiveFlag = isDraftFlag ? 0 : item.isActive ? 1 : 0;
+  const showInTickerFlag = item.showInTicker === false ? 0 : 1;
+  const sortOrderVal = Math.max(0, Math.min(9999, Math.round(Number(item.sortOrder ?? 10))));
   await d1Run(
     db
       .prepare(
         `INSERT INTO news (
            id, title, content, color, size, is_urgent, display_seconds, starts_at, ends_at,
-           is_active, created_by, updated_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           published_at, is_active, is_draft, show_in_ticker, sort_order,
+           created_by, updated_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            content = excluded.content,
@@ -852,7 +899,11 @@ export async function upsertNewsD1(db: D1Database, item: D1NewsRecord): Promise<
            display_seconds = excluded.display_seconds,
            starts_at = excluded.starts_at,
            ends_at = excluded.ends_at,
+           published_at = excluded.published_at,
            is_active = excluded.is_active,
+           is_draft = excluded.is_draft,
+           show_in_ticker = excluded.show_in_ticker,
+           sort_order = excluded.sort_order,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`
       )
@@ -866,7 +917,11 @@ export async function upsertNewsD1(db: D1Database, item: D1NewsRecord): Promise<
         item.displaySeconds,
         item.startsAt,
         item.endsAt,
-        item.isActive ? 1 : 0,
+        item.publishedAt || null,
+        isActiveFlag,
+        isDraftFlag,
+        showInTickerFlag,
+        sortOrderVal,
         item.createdBy,
         item.updatedBy,
         item.createdAt,

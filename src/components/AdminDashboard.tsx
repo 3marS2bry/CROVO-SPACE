@@ -908,16 +908,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="quick-reset-regular-prices-btn"
-            disabled={resettingPrices}
-            onClick={handleResetRegularPrices}
-            className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-black flex items-center gap-1.5 font-ios shadow-sm disabled:opacity-60 cursor-pointer"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${resettingPrices ? 'animate-spin' : ''}`} />
-            <span>{resettingPrices ? 'جاري الإرجاع...' : 'إرجاع الأسعار للعادية'}</span>
-          </button>
+          {!competitionMode && (
+            <button
+              type="button"
+              data-testid="quick-reset-regular-prices-btn"
+              disabled={resettingPrices}
+              onClick={handleResetRegularPrices}
+              className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-black flex items-center gap-1.5 font-ios shadow-sm disabled:opacity-60 cursor-pointer"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${resettingPrices ? 'animate-spin' : ''}`} />
+              <span>{resettingPrices ? 'جاري الإرجاع...' : 'إرجاع الأسعار للعادية'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1962,112 +1964,124 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <form onSubmit={handleRequestSaveSettings} className="space-y-5 text-xs font-ios">
           <div className="clay-card p-4 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <h2 className="text-base font-black font-decorative">إدارة الأسعار، العرض وواتساب Click-to-Chat</h2>
-              <button
-                type="button"
-                data-testid="reset-regular-prices-btn"
-                disabled={resettingPrices}
-                onClick={handleResetRegularPrices}
-                className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-md disabled:opacity-60 cursor-pointer shrink-0"
-              >
-                <RotateCcw className={`w-3.5 h-3.5 ${resettingPrices ? 'animate-spin' : ''}`} />
-                <span>
-                  {resettingPrices ? 'جاري الإرجاع والحفظ...' : 'إرجاع جميع الأسعار للعادية الآن'}
-                </span>
-              </button>
+              <h2 className="text-base font-black font-decorative">
+                {competitionMode
+                  ? 'إعدادات التواصل الرسمية والنظام'
+                  : 'إدارة الأسعار، العرض وواتساب Click-to-Chat'}
+              </h2>
+              {!competitionMode && (
+                <button
+                  type="button"
+                  data-testid="reset-regular-prices-btn"
+                  disabled={resettingPrices}
+                  onClick={handleResetRegularPrices}
+                  className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-md disabled:opacity-60 cursor-pointer shrink-0"
+                >
+                  <RotateCcw className={`w-3.5 h-3.5 ${resettingPrices ? 'animate-spin' : ''}`} />
+                  <span>
+                    {resettingPrices ? 'جاري الإرجاع والحفظ...' : 'إرجاع جميع الأسعار للعادية الآن'}
+                  </span>
+                </button>
+              )}
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="p-3 rounded-2xl clay-inset space-y-2">
-                <div className="font-black text-slate-900">QUREO (منفردة)</div>
-                <label className="block">
-                  <span className="text-[11px] font-bold">سعر العرض:</span>
-                  <input
-                    type="number"
-                    value={qureoOfferPrice}
-                    onChange={(e) => setQureoOfferPrice(Number(e.target.value))}
-                    className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[11px] font-bold">السعر العادي:</span>
-                  <input
-                    type="number"
-                    value={qureoOldPrice}
-                    onChange={(e) => setQureoOldPrice(Number(e.target.value))}
-                    className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
-                  />
-                </label>
-              </div>
+            {!competitionMode && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 rounded-2xl clay-inset space-y-2">
+                  <div className="font-black text-slate-900">QUREO (منفردة)</div>
+                  <label className="block">
+                    <span className="text-[11px] font-bold">سعر العرض:</span>
+                    <input
+                      type="number"
+                      value={qureoOfferPrice}
+                      onChange={(e) => setQureoOfferPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-bold">السعر العادي:</span>
+                    <input
+                      type="number"
+                      value={qureoOldPrice}
+                      onChange={(e) => setQureoOldPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
+                    />
+                  </label>
+                </div>
 
-              <div className="p-3 rounded-2xl clay-inset space-y-2">
-                <div className="font-black text-slate-900">ثقافة مالية (منفردة)</div>
-                <label className="block">
-                  <span className="text-[11px] font-bold">سعر العرض:</span>
-                  <input
-                    type="number"
-                    value={finOfferPrice}
-                    onChange={(e) => setFinOfferPrice(Number(e.target.value))}
-                    className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[11px] font-bold">السعر العادي:</span>
-                  <input
-                    type="number"
-                    value={finOldPrice}
-                    onChange={(e) => setFinOldPrice(Number(e.target.value))}
-                    className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
-                  />
-                </label>
-              </div>
+                <div className="p-3 rounded-2xl clay-inset space-y-2">
+                  <div className="font-black text-slate-900">ثقافة مالية (منفردة)</div>
+                  <label className="block">
+                    <span className="text-[11px] font-bold">سعر العرض:</span>
+                    <input
+                      type="number"
+                      value={finOfferPrice}
+                      onChange={(e) => setFinOfferPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-bold">السعر العادي:</span>
+                    <input
+                      type="number"
+                      value={finOldPrice}
+                      onChange={(e) => setFinOldPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
+                    />
+                  </label>
+                </div>
 
-              <div className="p-3 rounded-2xl clay-inset space-y-2">
-                <div className="font-black text-slate-900">المنصتين معاً</div>
-                <label className="block">
-                  <span className="text-[11px] font-bold">سعر العرض:</span>
-                  <input
-                    type="number"
-                    value={bundleOfferPrice}
-                    onChange={(e) => setBundleOfferPrice(Number(e.target.value))}
-                    className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-[11px] font-bold">السعر العادي:</span>
-                  <input
-                    type="number"
-                    value={bundleOldPrice}
-                    onChange={(e) => setBundleOldPrice(Number(e.target.value))}
-                    className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
-                  />
-                </label>
+                <div className="p-3 rounded-2xl clay-inset space-y-2">
+                  <div className="font-black text-slate-900">المنصتين معاً</div>
+                  <label className="block">
+                    <span className="text-[11px] font-bold">سعر العرض:</span>
+                    <input
+                      type="number"
+                      value={bundleOfferPrice}
+                      onChange={(e) => setBundleOfferPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-bold">السعر العادي:</span>
+                    <input
+                      type="number"
+                      value={bundleOldPrice}
+                      onChange={(e) => setBundleOldPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg clay-card font-mono"
+                    />
+                  </label>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="block p-3 rounded-2xl clay-inset">
-                <span className="font-bold block mb-1">موعد انتهاء العرض:</span>
-                <input
-                  type="datetime-local"
-                  value={offerEndsLocal}
-                  onChange={(e) => setOfferEndsLocal(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg clay-card font-mono"
-                />
-              </label>
+              {!competitionMode && (
+                <>
+                  <label className="block p-3 rounded-2xl clay-inset">
+                    <span className="font-bold block mb-1">موعد انتهاء العرض:</span>
+                    <input
+                      type="datetime-local"
+                      value={offerEndsLocal}
+                      onChange={(e) => setOfferEndsLocal(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg clay-card font-mono"
+                    />
+                  </label>
 
-              <label className="block p-3 rounded-2xl clay-inset">
-                <span className="font-bold block mb-1">سلوك الأسعار بعد انتهاء العداد:</span>
-                <select
-                  value={afterOfferMode}
-                  onChange={(e) =>
-                    setAfterOfferMode(e.target.value as 'regular_price' | 'extended_offer')
-                  }
-                  className="w-full px-3 py-2 rounded-lg clay-card font-ios"
-                >
-                  <option value="regular_price">العودة للأسعار العادية</option>
-                  <option value="extended_offer">الإبقاء على سعر العرض (تمديد تلقائي)</option>
-                </select>
-              </label>
+                  <label className="block p-3 rounded-2xl clay-inset">
+                    <span className="font-bold block mb-1">سلوك الأسعار بعد انتهاء العداد:</span>
+                    <select
+                      value={afterOfferMode}
+                      onChange={(e) =>
+                        setAfterOfferMode(e.target.value as 'regular_price' | 'extended_offer')
+                      }
+                      className="w-full px-3 py-2 rounded-lg clay-card font-ios"
+                    >
+                      <option value="regular_price">العودة للأسعار العادية</option>
+                      <option value="extended_offer">الإبقاء على سعر العرض (تمديد تلقائي)</option>
+                    </select>
+                  </label>
+                </>
+              )}
 
               <label className="block p-3 rounded-2xl clay-inset">
                 <span className="font-bold block mb-1">
@@ -2087,23 +2101,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </span>
               </label>
 
-              <label className="block p-3 rounded-2xl clay-inset">
-                <span className="font-bold block mb-1">
-                  رقم المحفظة / فودافون كاش (للتحويل المالي فقط):
-                </span>
-                <input
-                  type="text"
-                  dir="ltr"
-                  data-testid="settings-wallet-input"
-                  value={paymentWalletNumber}
-                  onChange={(e) => setPaymentWalletNumber(e.target.value)}
-                  placeholder={PAYMENT_WALLET_NUMBER}
-                  className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
-                />
-                <span className="text-[10px] text-slate-500 block mt-1">
-                  للتحويل المالي اليدوي فقط داخل نافذة الاشتراك ولا يُفتح كواتساب
-                </span>
-              </label>
+              {!competitionMode && (
+                <label className="block p-3 rounded-2xl clay-inset">
+                  <span className="font-bold block mb-1">
+                    رقم المحفظة / فودافون كاش (للتحويل المالي فقط):
+                  </span>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    data-testid="settings-wallet-input"
+                    value={paymentWalletNumber}
+                    onChange={(e) => setPaymentWalletNumber(e.target.value)}
+                    placeholder={PAYMENT_WALLET_NUMBER}
+                    className="w-full px-3 py-2 rounded-lg clay-card font-mono text-left"
+                  />
+                  <span className="text-[10px] text-slate-500 block mt-1">
+                    للتحويل المالي اليدوي فقط داخل نافذة الاشتراك ولا يُفتح كواتساب
+                  </span>
+                </label>
+              )}
 
               <div className="p-3 rounded-2xl clay-inset space-y-2">
                 <label className="flex items-center gap-2 cursor-pointer font-bold">
@@ -2181,14 +2197,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              <label className="p-3 rounded-2xl clay-inset flex items-center gap-2.5 cursor-pointer font-bold">
-                <input
-                  type="checkbox"
-                  checked={ordersEnabled}
-                  onChange={(e) => setOrdersEnabled(e.target.checked)}
-                />
-                <span>تشغيل استقبال طلبات الاشتراك الجديدة</span>
-              </label>
+              {!competitionMode && (
+                <label className="p-3 rounded-2xl clay-inset flex items-center gap-2.5 cursor-pointer font-bold">
+                  <input
+                    type="checkbox"
+                    checked={ordersEnabled}
+                    onChange={(e) => setOrdersEnabled(e.target.checked)}
+                  />
+                  <span>تشغيل استقبال طلبات الاشتراك الجديدة</span>
+                </label>
+              )}
 
               <div className="p-3 rounded-2xl clay-inset space-y-2 sm:col-span-2">
                 <div className="flex items-center gap-2">
@@ -2237,21 +2255,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   مراجعة وتأكيد التعديلات قبل تطبيقها على الموقع للجميع:
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px] font-mono">
-                  <div className="p-2 rounded-xl bg-white/80">
-                    QUREO: {qureoOfferPrice} ج (عادي {qureoOldPrice} ج)
-                  </div>
-                  <div className="p-2 rounded-xl bg-white/80">
-                    ثقافة مالية: {finOfferPrice} ج (عادي {finOldPrice} ج)
-                  </div>
-                  <div className="p-2 rounded-xl bg-white/80">
-                    المنصتين: {bundleOfferPrice} ج (عادي {bundleOldPrice} ج)
-                  </div>
+                  {!competitionMode && (
+                    <>
+                      <div className="p-2 rounded-xl bg-white/80">
+                        QUREO: {qureoOfferPrice} ج (عادي {qureoOldPrice} ج)
+                      </div>
+                      <div className="p-2 rounded-xl bg-white/80">
+                        ثقافة مالية: {finOfferPrice} ج (عادي {finOldPrice} ج)
+                      </div>
+                      <div className="p-2 rounded-xl bg-white/80">
+                        المنصتين: {bundleOfferPrice} ج (عادي {bundleOldPrice} ج)
+                      </div>
+                    </>
+                  )}
                   <div className="p-2 rounded-xl bg-white/80" dir="ltr">
                     WhatsApp: {adminWhatsappDisplay}
                   </div>
-                  <div className="p-2 rounded-xl bg-white/80" dir="ltr">
-                    Wallet: {paymentWalletNumber}
-                  </div>
+                  {!competitionMode && (
+                    <div className="p-2 rounded-xl bg-white/80" dir="ltr">
+                      Wallet: {paymentWalletNumber}
+                    </div>
+                  )}
                   <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
                     واتساب احتياطي: {backupWhatsappEnabled && backupWhatsappNumber ? backupWhatsappNumber : 'معطّل'}
                   </div>
@@ -2264,12 +2288,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div className="p-2 rounded-xl bg-white/80 truncate font-sans font-bold">
                     جروب التليجرام: {telegramGroupUrl.trim() ? telegramGroupUrl : 'مخفي (فارغ)'}
                   </div>
-                  <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
-                    بعد العداد: {afterOfferMode === 'regular_price' ? 'السعر العادي' : 'تمديد العرض'}
-                  </div>
-                  <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
-                    استقبال الطلبات: {ordersEnabled ? 'مفعّل' : 'موقوف'}
-                  </div>
+                  {!competitionMode && (
+                    <>
+                      <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
+                        بعد العداد: {afterOfferMode === 'regular_price' ? 'السعر العادي' : 'تمديد العرض'}
+                      </div>
+                      <div className="p-2 rounded-xl bg-white/80 font-sans font-bold">
+                        استقبال الطلبات: {ordersEnabled ? 'مفعّل' : 'موقوف'}
+                      </div>
+                    </>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -2297,7 +2325,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="clay-apple-blue px-6 py-3 rounded-xl text-sm font-black text-white flex items-center gap-2 shadow-md"
               >
                 <Save className="w-4 h-4" />
-                <span>مراجعة وحفظ الأسعار وإعدادات الطلبات</span>
+                <span>
+                  {competitionMode
+                    ? 'مراجعة وحفظ إعدادات التواصل'
+                    : 'مراجعة وحفظ الأسعار وإعدادات الطلبات'}
+                </span>
               </button>
             )}
           </div>

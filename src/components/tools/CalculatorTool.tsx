@@ -223,6 +223,10 @@ export const CalculatorTool: React.FC = () => {
   }, [st.toks, st.cur]);
 
   const runAction = useCallback((act: KeyAction, isShiftAware = false) => {
+    if (!('t' in act) && act.f === 'mode') {
+      setModeOpen(true);
+      return;
+    }
     setSt((prev) => {
       const next: CalcState = {
         ...prev,
@@ -354,7 +358,6 @@ export const CalculatorTool: React.FC = () => {
           next.asDec = !prev.asDec;
           return next;
         case 'mode':
-          setModeOpen(true);
           return next;
         case 'eq': {
           if (!next.toks.length) return next;
@@ -487,7 +490,7 @@ export const CalculatorTool: React.FC = () => {
     const isShOn = main === 'SHIFT' && st.shift;
     const isAlOn = main === 'ALPHA' && st.alpha;
     let bgClass =
-      'bg-gradient-to-br from-[#6577A3] to-[#3A4670] text-white shadow-[4px_5px_10px_rgba(58,70,112,0.34),-3px_-3px_7px_rgba(255,255,255,0.85)] pt-2.5 text-[12.5px] sm:text-[13.5px]';
+      'bg-gradient-to-br from-[#6577A3] to-[#3A4670] text-white shadow-[4px_5px_10px_rgba(58,70,112,0.34),-3px_-3px_7px_rgba(255,255,255,0.85)] pt-2.5 text-[10.5px] sm:text-[13px]';
     if (kind === 'n') {
       bgClass =
         'bg-gradient-to-br from-white to-[#E6EBF6] text-[#1E2A3B] text-[18px] sm:text-[20px] shadow-[4px_4px_10px_rgba(94,110,150,0.18),-3px_-3px_8px_rgba(255,255,255,0.95)]';
@@ -510,7 +513,7 @@ export const CalculatorTool: React.FC = () => {
         key={`${main}_${idx}`}
         type="button"
         onClick={() => handlePress(k)}
-        className={`relative border-none rounded-[14px] h-[48px] sm:h-[50px] font-ios font-bold select-none active:translate-y-0.5 transition-transform cursor-pointer ${bgClass} ${
+        className={`relative border-none rounded-[12px] sm:rounded-[14px] h-[46px] sm:h-[50px] px-0.5 font-ios font-bold select-none active:translate-y-0.5 transition-transform cursor-pointer ${bgClass} ${
           isShOn || isAlOn ? 'ring-2 ring-indigo-500' : ''
         }`}
       >
@@ -538,7 +541,7 @@ export const CalculatorTool: React.FC = () => {
   };
 
   return (
-    <div ref={rootRef} className="clay-card p-4 sm:p-5 rounded-[34px] space-y-3.5 max-w-[440px] mx-auto">
+    <div ref={rootRef} className="clay-card p-3 sm:p-5 rounded-[26px] sm:rounded-[34px] space-y-3 sm:space-y-3.5 max-w-[440px] mx-auto">
       <div className="flex items-center justify-between px-1.5 text-[11px] font-extrabold tracking-wider text-slate-500" dir="ltr">
         <span>
           CROVO <b className="text-indigo-600">CALC</b> ES
@@ -603,25 +606,25 @@ export const CalculatorTool: React.FC = () => {
       </div>
 
       {/* Keypads */}
-      <div className="grid grid-cols-6 gap-2" dir="ltr">
+      <div className="grid grid-cols-6 gap-1.5 sm:gap-2" dir="ltr">
         {TOP_KEYS.slice(0, 6).map(renderKeyButton)}
       </div>
-      <div className="grid grid-cols-6 gap-2" dir="ltr">
+      <div className="grid grid-cols-6 gap-1.5 sm:gap-2" dir="ltr">
         {TOP_KEYS.slice(6).map(renderKeyButton)}
       </div>
-      <div className="grid grid-cols-5 gap-2" dir="ltr">
+      <div className="grid grid-cols-5 gap-1.5 sm:gap-2" dir="ltr">
         {NUM_KEYS.map(renderKeyButton)}
       </div>
 
       {/* MODE / SETUP Modal */}
       {modeOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget) setModeOpen(false);
           }}
         >
-          <div className="clay-card p-5 w-full max-w-md space-y-4">
+          <div className="clay-card p-5 rounded-t-3xl sm:rounded-3xl w-full max-w-md space-y-4 pb-[calc(env(safe-area-inset-bottom,0px)+1.25rem)] sm:pb-5">
             <h2 className="text-lg font-black font-mono text-slate-900" dir="ltr">
               MODE / SETUP
             </h2>
